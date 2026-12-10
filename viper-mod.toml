@@ -1,0 +1,7 @@
+# What the VIper marketplace needs to know about this mod. The version is the one in Cargo.toml.
+id = "open-carry"
+dll = "viper_open_carry.dll"
+name = "Open Carry (No Police for Carrying Guns)"
+description = "Prevents store clerks and civilians from panicking or calling 911 when you peacefully carry or hold weapons in public or inside shops. Immediately restores normal AI and law enforcement reactions if you fire a weapon, aim at a ped/clerk, attack, cause explosions, or already have a legitimate wanted level."
+license = "GPL-3.0-or-later"
+abi = 2
