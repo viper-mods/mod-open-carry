@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.7-beta.1
+
+- **Fixed: cops tagging/busting the player for open-carrying weapons.**
+  - Clamps `max_wanted_level` to `0` while peaceful (blocking `edx != 0` unignorable crime flags and APB/recognition spikes that bypass `CWantedComp + 0x14` bit `0x20`), restoring the previous max wanted level (`6`) on the exact frame of any hostile action, toggle-off, or unload.
+  - Continuously re-asserts `ignored_by_police`, `ignored_by_everyone`, `PLAYER::SET_POLICE_IGNORE_PLAYER(pid, true)`, and `PLAYER::SET_DISPATCH_COPS_FOR_PLAYER(pid, false)` when game scripts reset them, instead of latching them only once.
+  - Adds a lightweight per-frame tick (`1 ms`) that calls `EVENT::SUPPRESS_SHOCKING_EVENTS_NEXT_FRAME` and `EVENT::SUPPRESS_AGITATION_EVENTS_NEXT_FRAME` while peaceful to stop `EVENT_SHOCKING_VISIBLE_WEAPON` and cop agitation/confrontation before officers react — while dropping all protection on frame 0 if you fire, aim at a ped, melee, damage someone, or cause an explosion.
+  - Wipes residual APB/recognition state once when cleanly entering peaceful mode at 0 stars.
+- **Updated VIper SDK to `4e6f1473` (`v0.3.12`)** for Scaleform menu fixes and per-mod logging.
+
 ## v0.1.6
 
 - **Fixed: double presses in mod menus.** With several mods installed, one tap of an arrow key,

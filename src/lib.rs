@@ -58,12 +58,16 @@ const COOLDOWN_PRESETS_MS: [u64; 4] = [10_000, 15_000, 30_000, 60_000];
 const COOLDOWN_LABELS: [&str; 4] = ["10s", "15s", "30s", "60s"];
 const DEFAULT_COOLDOWN_IDX: usize = 1; // 15s
 
-/// Fast hostility & wanted-state poll interval (ms) — 20 Hz for instant restoration on combat.
+/// Fast per-frame shocking/agitation suppression & trigger-pull check interval (ms).
+const FRAME_TICK_INTERVAL_MS: u64 = 1;
+/// Hostility & wanted-state entity scan interval (ms) — 20 Hz for instant restoration on combat.
 const TICK_INTERVAL_MS: u64 = 50;
 /// Civilian/clerk flee-calming scan interval (ms).
 const CALM_SCAN_INTERVAL_MS: u64 = 150;
 /// Menu live-refresh interval (ms) while open.
 const MENU_REFRESH_MS: u64 = 250;
+/// Default max wanted level to restore when leaving peaceful mode.
+const DEFAULT_MAX_WANTED_LEVEL: u32 = 6;
 
 /// Radius (m) within which nearby non-hostile civilians & store clerks are calmed.
 const CALM_RADIUS_M: f32 = 45.0;
@@ -104,6 +108,21 @@ const NATIVE_IS_PED_HUMAN: u64 = 0x566D_8862_467F_F9E2;
 /// `(Handle ped, i32 taskType) -> bool` (`game_scarlett_master.exe` RVA `0x044BEC30`):
 /// true when `taskType` is currently active in the ped's `CQueriableInterface`.
 const NATIVE_GET_IS_TASK_ACTIVE: u64 = 0x3855_BEAA_4F89_FCCE;
+/// `PLAYER::PLAYER_ID() -> i32` (`game_scarlett_master.exe` RVA `0x022D3120`):
+/// returns the local player index (typically `0`).
+const NATIVE_PLAYER_ID: u64 = 0xBE0F_39BF_DF49_C015;
+/// `PLAYER::SET_POLICE_IGNORE_PLAYER(Player player, BOOL toggle)` (`RVA 0x03E90FF0`):
+/// full script-level police-ignore flag (prevents cop confrontation/targeting).
+const NATIVE_SET_POLICE_IGNORE_PLAYER: u64 = 0x3CDC_5451_252F_7504;
+/// `PLAYER::SET_DISPATCH_COPS_FOR_PLAYER(Player player, BOOL toggle)` (`RVA 0x03E90440`):
+/// prevents patrol/dispatch units from being assigned to the player while peaceful.
+const NATIVE_SET_DISPATCH_COPS_FOR_PLAYER: u64 = 0x7042_B9CC_AD69_C9EC;
+/// `EVENT::SUPPRESS_SHOCKING_EVENTS_NEXT_FRAME()` (`RVA 0x03C17800`):
+/// suppresses `EVENT_SHOCKING_VISIBLE_WEAPON` & weapon-threat events on the next frame.
+const NATIVE_SUPPRESS_SHOCKING_EVENTS_NEXT_FRAME: u64 = 0xB1B1_B196_7B66_B052;
+/// `EVENT::SUPPRESS_AGITATION_EVENTS_NEXT_FRAME()` (`RVA 0x03C177C0`):
+/// suppresses RAGE police agitation/confrontation escalation on the next frame.
+const NATIVE_SUPPRESS_AGITATION_EVENTS_NEXT_FRAME: u64 = 0xAC6D_FA7D_490B_7DAE;
 
 /// Verified GTA VI 1.0.2.1 AI task type ID for `CTaskFlee` (`TASK_FLEE_ENTITY` / `TASK_FLEE_COORD`).
 const TASK_TYPE_FLEE: i32 = 207;
@@ -187,6 +206,9 @@ struct ProtectionDecision {
     mode: StatusMode,
     apply_police_ignore: bool,
     apply_everyone_ignore: bool,
+    clamp_max_wanted: bool,
+    disable_cop_dispatch: bool,
+    suppress_events: bool,
     calm_nearby_peds: bool,
     clear_one_star_spike: bool,
     cooldown_remaining_ms: u64,
@@ -198,6 +220,9 @@ impl ProtectionDecision {
             mode: StatusMode::Disabled,
             apply_police_ignore: false,
             apply_everyone_ignore: false,
+            clamp_max_wanted: false,
+            disable_cop_dispatch: false,
+            suppress_events: false,
             calm_nearby_peds: false,
             clear_one_star_spike: false,
             cooldown_remaining_ms: 0,
@@ -209,11 +234,20 @@ impl ProtectionDecision {
             mode: StatusMode::Hostile,
             apply_police_ignore: false,
             apply_everyone_ignore: false,
+            clamp_max_wanted: false,
+            disable_cop_dispatch: false,
+            suppress_events: false,
             calm_nearby_peds: false,
             clear_one_star_spike: false,
             cooldown_remaining_ms,
         }
     }
+}
+
+/// Returns true if a desired `true` flag needs to be written (either we haven't set it yet,
+/// or the live game state was cleared by a script/transition).
+const fn needs_enable_reassert(current_live: Option<bool>, we_own: bool) -> bool {
+    !we_own || !matches!(current_live, Some(true))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -296,6 +330,9 @@ impl PeacefulState {
                     mode: StatusMode::Peaceful,
                     apply_police_ignore: true,
                     apply_everyone_ignore: config.calm_civilians,
+                    clamp_max_wanted: true,
+                    disable_cop_dispatch: true,
+                    suppress_events: true,
                     calm_nearby_peds: config.calm_civilians,
                     clear_one_star_spike: true,
                     cooldown_remaining_ms: 0,
@@ -319,6 +356,9 @@ impl PeacefulState {
             mode: StatusMode::Peaceful,
             apply_police_ignore: config.block_911,
             apply_everyone_ignore: config.calm_civilians,
+            clamp_max_wanted: config.block_911,
+            disable_cop_dispatch: config.block_911,
+            suppress_events: config.block_911 || config.calm_civilians,
             calm_nearby_peds: config.calm_civilians,
             clear_one_star_spike: false,
             cooldown_remaining_ms: 0,
@@ -410,6 +450,12 @@ struct OpenCarryState {
     we_set_police_ignore: bool,
     /// Whether THIS mod currently owns the `ignored_by_everyone` flag on the player.
     we_set_everyone_ignore: bool,
+    /// Whether THIS mod currently clamped `max_wanted_level` to 0.
+    we_clamped_max_wanted: bool,
+    /// Previous non-zero `max_wanted_level` to restore when leaving peaceful mode.
+    saved_max_wanted: u32,
+    /// Whether THIS mod currently disabled `SET_DISPATCH_COPS_FOR_PLAYER`.
+    we_disabled_dispatch: bool,
     /// Last observed `me.last_fired_ms()` timestamp for detecting new gunshots.
     prev_last_fired_ms: u32,
     /// Timestamp (ms) of the last civilian flee-calming scan.
@@ -422,7 +468,7 @@ struct OpenCarryState {
     calmed_keys: BTreeSet<EntityKey>,
     /// Nearby ped health tracker for damage/kill detection.
     ped_health: PedHealthTracker,
-    /// Last evaluated decision (for menu live status readout).
+    /// Last evaluated decision (for menu live status readout & per-frame suppression).
     last_decision: ProtectionDecision,
     /// Last observed wanted level (for menu live status readout).
     last_wanted_level: u32,
@@ -435,6 +481,9 @@ impl Default for OpenCarryState {
             peaceful: PeacefulState::default(),
             we_set_police_ignore: false,
             we_set_everyone_ignore: false,
+            we_clamped_max_wanted: false,
+            saved_max_wanted: DEFAULT_MAX_WANTED_LEVEL,
+            we_disabled_dispatch: false,
             prev_last_fired_ms: 0,
             last_calm_scan_ms: 0,
             calmed_total: 0,
@@ -519,14 +568,54 @@ fn is_ped_fleeing(g: &Game<'_>, ped: &Ped<'_>) -> bool {
         .is_ok_and(|t| t.status(g).is_active())
 }
 
+fn local_player_id(g: &Game<'_>) -> i32 {
+    // SAFETY: Verified GTA VI 1.0.2.1 native `PLAYER::PLAYER_ID` `() -> i32`.
+    unsafe { g.call_by_hash(NATIVE_PLAYER_ID, &Args::new(), 1) }
+        .map(|r| r.i32())
+        .unwrap_or(0)
+}
+
+fn native_set_police_ignore_player(g: &Game<'_>, player_id: i32, ignored: bool) {
+    let mut a = Args::new();
+    a.i32(player_id).bool(ignored);
+    // SAFETY: Verified GTA VI 1.0.2.1 native `PLAYER::SET_POLICE_IGNORE_PLAYER` `(i32, bool) -> ()`.
+    let _ = unsafe { g.call_by_hash(NATIVE_SET_POLICE_IGNORE_PLAYER, &a, 0) };
+}
+
+fn native_set_dispatch_cops_for_player(g: &Game<'_>, player_id: i32, enabled: bool) {
+    let mut a = Args::new();
+    a.i32(player_id).bool(enabled);
+    // SAFETY: Verified GTA VI 1.0.2.1 native `PLAYER::SET_DISPATCH_COPS_FOR_PLAYER` `(i32, bool) -> ()`.
+    let _ = unsafe { g.call_by_hash(NATIVE_SET_DISPATCH_COPS_FOR_PLAYER, &a, 0) };
+}
+
+fn native_suppress_shocking_and_agitation_next_frame(g: &Game<'_>) {
+    let empty = Args::new();
+    // SAFETY: Verified GTA VI 1.0.2.1 natives `EVENT::SUPPRESS_SHOCKING_EVENTS_NEXT_FRAME` and
+    // `EVENT::SUPPRESS_AGITATION_EVENTS_NEXT_FRAME`, both `() -> ()`.
+    let _ = unsafe { g.call_by_hash(NATIVE_SUPPRESS_SHOCKING_EVENTS_NEXT_FRAME, &empty, 0) };
+    let _ = unsafe { g.call_by_hash(NATIVE_SUPPRESS_AGITATION_EVENTS_NEXT_FRAME, &empty, 0) };
+}
+
 // -------------------------------------------------------------------------------------------------
 // Protection Application & Clean Restoration
 // -------------------------------------------------------------------------------------------------
 
 fn restore_player_flags(g: &Game<'_>, st: &mut OpenCarryState) {
+    let pid = local_player_id(g);
+    if st.we_clamped_max_wanted {
+        let restore = st.saved_max_wanted.clamp(1, DEFAULT_MAX_WANTED_LEVEL);
+        let _ = g.set_max_wanted_level(restore);
+        st.we_clamped_max_wanted = false;
+    }
+    if st.we_disabled_dispatch {
+        native_set_dispatch_cops_for_player(g, pid, true);
+        st.we_disabled_dispatch = false;
+    }
     if let Ok(me) = g.player() {
         if st.we_set_police_ignore {
             let _ = me.set_ignored_by_police(false);
+            native_set_police_ignore_player(g, pid, false);
             st.we_set_police_ignore = false;
         }
         if st.we_set_everyone_ignore {
@@ -534,35 +623,143 @@ fn restore_player_flags(g: &Game<'_>, st: &mut OpenCarryState) {
             st.we_set_everyone_ignore = false;
         }
     } else {
+        if st.we_set_police_ignore {
+            native_set_police_ignore_player(g, pid, false);
+        }
         st.we_set_police_ignore = false;
         st.we_set_everyone_ignore = false;
     }
 }
 
-fn apply_flags(g: &Game<'_>, st: &mut OpenCarryState, decision: ProtectionDecision) {
+fn apply_flags(
+    g: &Game<'_>,
+    st: &mut OpenCarryState,
+    prev_mode: StatusMode,
+    wanted: u32,
+    decision: ProtectionDecision,
+) {
     let Ok(me) = g.player() else { return };
+    let pid = local_player_id(g);
 
-    if decision.apply_police_ignore {
-        if !st.we_set_police_ignore && me.set_ignored_by_police(true).is_ok() {
-            st.we_set_police_ignore = true;
+    // 1. Clamp max_wanted_level to 0 while peaceful so edx != 0 unignorable crimes and APB
+    //    incidents cannot accumulate points; re-assert if a game script raises it back.
+    if decision.clamp_max_wanted {
+        let cur_max = g.max_wanted_level();
+        if !st.we_clamped_max_wanted && cur_max > 0 {
+            st.saved_max_wanted = cur_max.min(DEFAULT_MAX_WANTED_LEVEL);
         }
+        if !st.we_clamped_max_wanted || cur_max != 0 {
+            if g.set_max_wanted_level(0).is_ok() {
+                st.we_clamped_max_wanted = true;
+            }
+        }
+    } else if st.we_clamped_max_wanted {
+        let restore = st.saved_max_wanted.clamp(1, DEFAULT_MAX_WANTED_LEVEL);
+        let _ = g.set_max_wanted_level(restore);
+        st.we_clamped_max_wanted = false;
+    }
+
+    // 2. Disable cop dispatch while peaceful; restore immediately on hostility/disable.
+    if decision.disable_cop_dispatch {
+        native_set_dispatch_cops_for_player(g, pid, false);
+        st.we_disabled_dispatch = true;
+    } else if st.we_disabled_dispatch {
+        native_set_dispatch_cops_for_player(g, pid, true);
+        st.we_disabled_dispatch = false;
+    }
+
+    // 3. Continuously re-assert police ignore (CWantedComp + 0x14 + script native) whenever
+    //    the game clears it (fixes stale-latch bug in v0.1.6).
+    if decision.apply_police_ignore {
+        let live_police = me.ignored_by_police().ok();
+        if needs_enable_reassert(live_police, st.we_set_police_ignore) {
+            if me.set_ignored_by_police(true).is_ok() {
+                st.we_set_police_ignore = true;
+            }
+        }
+        native_set_police_ignore_player(g, pid, true);
     } else if st.we_set_police_ignore {
         let _ = me.set_ignored_by_police(false);
+        native_set_police_ignore_player(g, pid, false);
         st.we_set_police_ignore = false;
     }
 
+    // 4. Continuously re-assert AI perception ignore (CWantedComp + 0x10) whenever cleared.
     if decision.apply_everyone_ignore {
-        if !st.we_set_everyone_ignore && me.set_ignored_by_everyone(true).is_ok() {
-            st.we_set_everyone_ignore = true;
+        let live_everyone = me.ignored_by_everyone().ok();
+        if needs_enable_reassert(live_everyone, st.we_set_everyone_ignore) {
+            if me.set_ignored_by_everyone(true).is_ok() {
+                st.we_set_everyone_ignore = true;
+            }
         }
     } else if st.we_set_everyone_ignore {
         let _ = me.set_ignored_by_everyone(false);
         st.we_set_everyone_ignore = false;
     }
 
-    if decision.clear_one_star_spike {
+    // 5. Clear 1-star peaceful spikes, OR wipe residual APB/recognition state once when cleanly
+    //    transitioning into Peaceful mode at 0 stars.
+    let entered_peaceful_clean = prev_mode != StatusMode::Peaceful
+        && decision.mode == StatusMode::Peaceful
+        && decision.apply_police_ignore
+        && wanted == 0;
+    if decision.clear_one_star_spike || entered_peaceful_clean {
         let _ = me.clear_wanted_level();
     }
+
+    // 6. Suppress shocking & police agitation events for the next frame while peaceful.
+    if decision.suppress_events {
+        native_suppress_shocking_and_agitation_next_frame(g);
+    }
+}
+
+/// Lightweight per-frame tick (`1 ms`) that keeps `SUPPRESS_SHOCKING_EVENTS_NEXT_FRAME` and
+/// `SUPPRESS_AGITATION_EVENTS_NEXT_FRAME` active on EVERY frame while peaceful, while dropping
+/// protection on frame 0 the instant a gunshot or armed trigger pull is detected.
+fn tick_frame_suppress(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
+    let Ok(me) = g.player() else {
+        return Ok(Flow::Continue);
+    };
+    if !me.is_alive() {
+        return Ok(Flow::Continue);
+    }
+
+    let now = g.now_ms();
+    let fired_ms = me.last_fired_ms().unwrap_or(0);
+    let armed = me.is_armed().unwrap_or(false);
+    let attack_pressed = controls::pressed(g, controls::ATTACK);
+
+    let mut st = state.borrow_mut();
+    if !st.config.enabled {
+        return Ok(Flow::Continue);
+    }
+
+    // Immediate frame-0 hostility check so shooting restores normal law with zero latency.
+    let mut fired_now = false;
+    if fired_ms != 0 && fired_ms != st.prev_last_fired_ms {
+        st.prev_last_fired_ms = fired_ms;
+        fired_now = true;
+    } else if armed && attack_pressed {
+        fired_now = true;
+    }
+
+    if fired_now {
+        st.peaceful.record_hostile(now, HostileReason::FiredWeapon);
+        let cfg = st.config;
+        let wanted = me.wanted_level().unwrap_or(0);
+        let prev_mode = st.last_decision.mode;
+        let decision = st.peaceful.evaluate(now, wanted, cfg);
+        st.last_decision = decision;
+        st.last_wanted_level = wanted;
+        apply_flags(g, &mut st, prev_mode, wanted, decision);
+        return Ok(Flow::Continue);
+    }
+
+    if st.last_decision.suppress_events {
+        native_suppress_shocking_and_agitation_next_frame(g);
+    }
+
+    Ok(Flow::Continue)
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -702,10 +899,11 @@ fn tick_open_carry(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
             st.peaceful.record_hostile(now, reason);
         }
         let cfg = st.config;
+        let prev_mode = st.last_decision.mode;
         let decision = st.peaceful.evaluate(now, wanted, cfg);
         st.last_decision = decision;
         st.last_wanted_level = wanted;
-        apply_flags(g, &mut st, decision);
+        apply_flags(g, &mut st, prev_mode, wanted, decision);
 
         let should_scan = decision.calm_nearby_peds
             && now.saturating_sub(st.last_calm_scan_ms) >= CALM_SCAN_INTERVAL_MS;
@@ -830,7 +1028,11 @@ impl OpenCarryMenu {
 impl MenuHandler for OpenCarryMenu {
     fn open(&mut self, g: &Game<'_>) -> Result<Page> {
         self.last_refresh_ms = g.now_ms();
-        Ok(Page::new(PAGE_MAIN, "VIper Open Carry v0.1.0", self.build_rows()))
+        Ok(Page::new(
+            PAGE_MAIN,
+            concat!("VIper Open Carry v", env!("CARGO_PKG_VERSION")),
+            self.build_rows(),
+        ))
     }
 
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
@@ -863,11 +1065,24 @@ impl MenuHandler for OpenCarryMenu {
                 }
                 ROW_BLOCK_911 => {
                     st.config.block_911 = !st.config.block_911;
-                    if !st.config.block_911 && st.we_set_police_ignore {
-                        if let Ok(me) = g.player() {
-                            let _ = me.set_ignored_by_police(false);
+                    if !st.config.block_911 {
+                        let pid = local_player_id(g);
+                        if st.we_clamped_max_wanted {
+                            let restore = st.saved_max_wanted.clamp(1, DEFAULT_MAX_WANTED_LEVEL);
+                            let _ = g.set_max_wanted_level(restore);
+                            st.we_clamped_max_wanted = false;
                         }
-                        st.we_set_police_ignore = false;
+                        if st.we_disabled_dispatch {
+                            native_set_dispatch_cops_for_player(g, pid, true);
+                            st.we_disabled_dispatch = false;
+                        }
+                        if st.we_set_police_ignore {
+                            if let Ok(me) = g.player() {
+                                let _ = me.set_ignored_by_police(false);
+                            }
+                            native_set_police_ignore_player(g, pid, false);
+                            st.we_set_police_ignore = false;
+                        }
                     }
                     Some(st.config)
                 }
@@ -940,7 +1155,11 @@ fn register(m: &mut Mod) {
             let mut st = s_start.borrow_mut();
             st.prev_last_fired_ms = me.last_fired_ms().unwrap_or(0);
         }
-        viper::log!("open-carry v0.1.0 started");
+        viper::log!("open-carry v{} started", env!("CARGO_PKG_VERSION"));
+        let s_frame = Rc::clone(&s_start);
+        g.every(FRAME_TICK_INTERVAL_MS, move |g| {
+            tick_frame_suppress(g, &s_frame)
+        });
         let s_tick = Rc::clone(&s_start);
         g.every(TICK_INTERVAL_MS, move |g| tick_open_carry(g, &s_tick));
         Ok(())
@@ -954,6 +1173,8 @@ fn register(m: &mut Mod) {
                 let mut st = s_evt.borrow_mut();
                 st.we_set_police_ignore = false;
                 st.we_set_everyone_ignore = false;
+                st.we_clamped_max_wanted = false;
+                st.we_disabled_dispatch = false;
                 st.peaceful.reset();
                 st.ped_health.clear();
                 st.calmed_keys.clear();
@@ -977,7 +1198,7 @@ fn register(m: &mut Mod) {
     m.on_unload(move |g| {
         let mut st = s_unload.borrow_mut();
         restore_player_flags(g, &mut st);
-        viper::log!("open-carry v0.1.0 unloaded cleanly");
+        viper::log!("open-carry v{} unloaded cleanly", env!("CARGO_PKG_VERSION"));
         Ok(())
     });
 }
@@ -1225,5 +1446,65 @@ mod tests {
             false,
             0.0,
         ));
+    }
+
+    #[test]
+    fn peaceful_clamps_max_wanted_disables_dispatch_and_suppresses_events() {
+        let cfg = OpenCarryConfig::default();
+        let mut st = PeacefulState::default();
+
+        let dec = st.evaluate(1_000, 0, cfg);
+        assert_eq!(dec.mode, StatusMode::Peaceful);
+        assert!(dec.clamp_max_wanted);
+        assert!(dec.disable_cop_dispatch);
+        assert!(dec.suppress_events);
+
+        // On firing, every protection layer drops immediately.
+        st.record_hostile(2_000, HostileReason::FiredWeapon);
+        let hostile = st.evaluate(2_000, 0, cfg);
+        assert_eq!(hostile.mode, StatusMode::Hostile);
+        assert!(!hostile.clamp_max_wanted);
+        assert!(!hostile.disable_cop_dispatch);
+        assert!(!hostile.suppress_events);
+    }
+
+    #[test]
+    fn reassert_helper_reapplies_when_game_clears_flag() {
+        // Not owned yet -> must apply.
+        assert!(needs_enable_reassert(Some(false), false));
+        assert!(needs_enable_reassert(Some(true), false));
+        // Owned and still live -> no redundant write.
+        assert!(!needs_enable_reassert(Some(true), true));
+        // Owned, but game script cleared it back to false -> MUST re-apply!
+        assert!(needs_enable_reassert(Some(false), true));
+        // Live read failed / unavailable -> re-apply defensively.
+        assert!(needs_enable_reassert(None, true));
+    }
+
+    #[test]
+    fn sub_toggles_keep_event_suppression_only_when_any_protection_enabled() {
+        let mut st = PeacefulState::default();
+
+        let none = OpenCarryConfig {
+            enabled: true,
+            calm_civilians: false,
+            block_911: false,
+            cooldown_idx: DEFAULT_COOLDOWN_IDX,
+        };
+        let d_none = st.evaluate(1_000, 0, none);
+        assert!(!d_none.clamp_max_wanted);
+        assert!(!d_none.disable_cop_dispatch);
+        assert!(!d_none.suppress_events);
+
+        let only_civs = OpenCarryConfig {
+            enabled: true,
+            calm_civilians: true,
+            block_911: false,
+            cooldown_idx: DEFAULT_COOLDOWN_IDX,
+        };
+        let d_civs = st.evaluate(2_000, 0, only_civs);
+        assert!(!d_civs.clamp_max_wanted);
+        assert!(!d_civs.disable_cop_dispatch);
+        assert!(d_civs.suppress_events);
     }
 }
