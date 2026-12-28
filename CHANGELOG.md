@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.7-beta.2
+
+- **Fixed: 100% crash on load (`0xc0000005` at game RVA `0x1c03384`, read `NULL + 0x248`).**
+  - Removed raw `call_by_hash` calls to `PLAYER::PLAYER_ID` (which dereferences `scrThread` TLS on VIper's home thread where no script thread is active) as well as unverified `PLAYER::SET_POLICE_IGNORE_PLAYER`, `PLAYER::SET_DISPATCH_COPS_FOR_PLAYER`, and `EVENT::SUPPRESS_*_NEXT_FRAME` script natives.
+  - Uses exclusively VIper's verified, `scrThread`-free typed SDK APIs (`g.set_max_wanted_level(0)`, continuously re-asserted `me.set_ignored_by_police(true)` / `me.set_ignored_by_everyone(true)`, and `me.clear_wanted_level()`), guarded by live `CWantedComp` readiness (`me.ignored_by_police().is_ok()`), plus a 1 ms fast tick for frame-0 hostility restoration and `max_wanted_level` clamping.
+
 ## v0.1.7-beta.1
 
 - **Fixed: cops tagging/busting the player for open-carrying weapons.**
