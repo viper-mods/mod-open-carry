@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.7-beta.3
+
+- **Fixed: Open Carry suppressing real wanted levels ("no stars at all") and aborting active police investigations (reported by Sean Diaz Tech).**
+  - Removed the per-frame `max_wanted_level = 0` clamp introduced in `v0.1.7-beta.1`/`.2` — real crimes (grenades, explosions, carjacking, murder, 2+ star crimes) now always raise wanted stars normally in GTA VI.
+  - Removed the `me.clear_wanted_level()` call when transitioning back to Peaceful at 0 stars, which previously executed `WANTED_SET_LEVEL(ped, 0, 1, 1, 1)` and destroyed active `CWantedIncident` investigations and search areas.
+  - Scoped peaceful open-carry flags (`ignored_by_police`, `ignored_by_everyone`, and 1-star open-carry spike clearing) strictly to when the player is **actually open-carrying on foot (`armed && !in_vehicle`)**; while unarmed or inside a vehicle, Open Carry immediately enters **Standby (Normal Law)** and releases all flags on frame 0.
+  - Expanded explosion hostility detection radius from `35 m` to `120 m` and added frame-0 detection for throwable, detonate, melee, and vehicle-attack controls (`INPUT_THROW_GRENADE`, `INPUT_DETONATE`, `INPUT_MELEE_ATTACK_*`, `INPUT_VEH_ATTACK*`).
+
 ## v0.1.7-beta.2
 
 - **Fixed: 100% crash on load (`0xc0000005` at game RVA `0x1c03384`, read `NULL + 0x248`).**
