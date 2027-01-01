@@ -23,7 +23,7 @@ source = "git+https://github.com/viper-community/viper?rev=4e6f1473ef2384a24f3f5
 
 [[package]]
 name = "viper-open-carry"
-version = "0.1.7-beta.3"
+version = "0.1.7"
 dependencies = [
  "viper",
  "viper-rt",

@@ -1,5 +1,8 @@
 # Changelog
 
+## v0.1.7
+- Stable release of v0.1.7-beta.3 (tester-confirmed: wanted stars and police investigations stay intact alongside Open Carry / Police Response Time). No code changes from v0.1.7-beta.3.
+
 ## v0.1.7-beta.3
 
 - **Fixed: Open Carry suppressing real wanted levels ("no stars at all") and aborting active police investigations (reported by Sean Diaz Tech).**
