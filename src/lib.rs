@@ -58,7 +58,9 @@ const COOLDOWN_PRESETS_MS: [u64; 4] = [10_000, 15_000, 30_000, 60_000];
 const COOLDOWN_LABELS: [&str; 4] = ["10s", "15s", "30s", "60s"];
 const DEFAULT_COOLDOWN_IDX: usize = 1; // 15s
 
-/// Fast hostility & wanted-state poll interval (ms) — 20 Hz for instant restoration on combat.
+/// Fast per-frame hostility & open-carry standby check interval (ms).
+const FRAME_TICK_INTERVAL_MS: u64 = 1;
+/// Hostility & wanted-state entity scan interval (ms) — 20 Hz for instant restoration on combat.
 const TICK_INTERVAL_MS: u64 = 50;
 /// Civilian/clerk flee-calming scan interval (ms).
 const CALM_SCAN_INTERVAL_MS: u64 = 150;
@@ -73,8 +75,17 @@ const AIM_CHECK_RANGE_M: f32 = 55.0;
 const AIM_CONE_MIN_COS: f32 = 0.990;
 /// Maximum range (m) for aim-cone fallback check.
 const AIM_CONE_MAX_DIST_M: f32 = 30.0;
-/// Radius (m) around the player within which an explosion counts as hostile.
-const EXPLOSION_CHECK_RADIUS_M: f32 = 35.0;
+/// Radius (m) around the player within which an explosion counts as hostile (covers thrown grenades & RPGs).
+const EXPLOSION_CHECK_RADIUS_M: f32 = 120.0;
+
+/// Extra combat/throwable controls checked on frame 0 alongside `controls::ATTACK`.
+const CTRL_THROW_GRENADE: controls::Control = controls::Control::named("INPUT_THROW_GRENADE");
+const CTRL_DETONATE: controls::Control = controls::Control::named("INPUT_DETONATE");
+const CTRL_MELEE_LIGHT: controls::Control = controls::Control::named("INPUT_MELEE_ATTACK_LIGHT");
+const CTRL_MELEE_HEAVY: controls::Control = controls::Control::named("INPUT_MELEE_ATTACK_HEAVY");
+const CTRL_MELEE_ALT: controls::Control = controls::Control::named("INPUT_MELEE_ATTACK_ALTERNATE");
+const CTRL_VEH_ATTACK: controls::Control = controls::Control::named("INPUT_VEH_ATTACK");
+const CTRL_VEH_ATTACK2: controls::Control = controls::Control::named("INPUT_VEH_ATTACK2");
 /// Distance (m) within which pressing Attack unarmed counts as a melee assault on a ped.
 const MELEE_RANGE_M: f32 = 3.5;
 /// Distance (m) within which a moving player vehicle hurting a ped counts as hostile.
@@ -178,6 +189,7 @@ impl HostileReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StatusMode {
     Disabled,
+    Standby,
     Peaceful,
     Hostile,
 }
@@ -204,6 +216,17 @@ impl ProtectionDecision {
         }
     }
 
+    const fn standby() -> Self {
+        Self {
+            mode: StatusMode::Standby,
+            apply_police_ignore: false,
+            apply_everyone_ignore: false,
+            calm_nearby_peds: false,
+            clear_one_star_spike: false,
+            cooldown_remaining_ms: 0,
+        }
+    }
+
     const fn hostile(cooldown_remaining_ms: u64) -> Self {
         Self {
             mode: StatusMode::Hostile,
@@ -214,6 +237,12 @@ impl ProtectionDecision {
             cooldown_remaining_ms,
         }
     }
+}
+
+/// Returns true if a desired `true` flag needs to be written (either we haven't set it yet,
+/// or the live game state was cleared by a script/transition).
+const fn needs_enable_reassert(current_live: Option<bool>, we_own: bool) -> bool {
+    !we_own || !matches!(current_live, Some(true))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -263,13 +292,17 @@ impl PeacefulState {
     /// - When `config.enabled == false`, protection is always off (normal law).
     /// - Any wanted level >= 2 is always a real crime — never cleared, marks hostile.
     /// - A 1-star wanted level is ONLY treated as a non-violent open-carry spike and cleared
-    ///   when `config.block_911` is on, `!had_legit_wanted`, AND the post-combat cooldown is
-    ///   completely clear (no recent shooting, aiming at peds, melee, damage, or explosions).
-    /// - Once `wanted_level == 0` and cooldown has elapsed, peaceful open-carry resumes.
+    ///   when `open_carrying` (armed on foot), `config.block_911` is on, `!had_legit_wanted`,
+    ///   AND the post-combat cooldown is completely clear.
+    /// - When `!open_carrying` (unarmed or inside a vehicle), Open Carry stays in `Standby`
+    ///   so normal GTA VI law & police dispatch are never suppressed.
+    /// - Never clamps `max_wanted_level` to 0 and never clears wanted at 0 stars (preserving
+    ///   in-progress police investigations and other mods' dispatch timers).
     fn evaluate(
         &mut self,
         now_ms: u64,
         wanted_level: u32,
+        open_carrying: bool,
         config: OpenCarryConfig,
     ) -> ProtectionDecision {
         if !config.enabled {
@@ -290,7 +323,9 @@ impl PeacefulState {
         }
 
         if wanted_level == 1 {
-            let clean = !self.had_legit_wanted && self.is_cooldown_clear(now_ms, cooldown_ms);
+            let clean = open_carrying
+                && !self.had_legit_wanted
+                && self.is_cooldown_clear(now_ms, cooldown_ms);
             if clean && config.block_911 {
                 return ProtectionDecision {
                     mode: StatusMode::Peaceful,
@@ -301,7 +336,7 @@ impl PeacefulState {
                     cooldown_remaining_ms: 0,
                 };
             }
-            // Real crime (earned after hostility or while block_911 was off) — never clear!
+            // Real crime (unarmed, in vehicle, after hostility, or block_911 off) — never clear!
             self.had_legit_wanted = true;
             let remaining = self.cooldown_remaining_ms(now_ms, cooldown_ms);
             return ProtectionDecision::hostile(remaining);
@@ -315,6 +350,10 @@ impl PeacefulState {
         }
 
         self.last_reason = HostileReason::None;
+        if !open_carrying {
+            return ProtectionDecision::standby();
+        }
+
         ProtectionDecision {
             mode: StatusMode::Peaceful,
             apply_police_ignore: config.block_911,
@@ -422,7 +461,7 @@ struct OpenCarryState {
     calmed_keys: BTreeSet<EntityKey>,
     /// Nearby ped health tracker for damage/kill detection.
     ped_health: PedHealthTracker,
-    /// Last evaluated decision (for menu live status readout).
+    /// Last evaluated decision (for menu live status readout & per-frame suppression).
     last_decision: ProtectionDecision,
     /// Last observed wanted level (for menu live status readout).
     last_wanted_level: u32,
@@ -520,7 +559,7 @@ fn is_ped_fleeing(g: &Game<'_>, ped: &Ped<'_>) -> bool {
 }
 
 // -------------------------------------------------------------------------------------------------
-// Protection Application & Clean Restoration
+// Protection Application & Clean Restoration (100% scrThread-free VIper SDK calls)
 // -------------------------------------------------------------------------------------------------
 
 fn restore_player_flags(g: &Game<'_>, st: &mut OpenCarryState) {
@@ -539,30 +578,125 @@ fn restore_player_flags(g: &Game<'_>, st: &mut OpenCarryState) {
     }
 }
 
-fn apply_flags(g: &Game<'_>, st: &mut OpenCarryState, decision: ProtectionDecision) {
+fn apply_flags(
+    g: &Game<'_>,
+    st: &mut OpenCarryState,
+    decision: ProtectionDecision,
+) {
     let Ok(me) = g.player() else { return };
 
+    // Wait until the player ped has a live CWantedComp (guards loading screens & transitions).
+    let Ok(live_police) = me.ignored_by_police() else {
+        return;
+    };
+    let live_everyone = me.ignored_by_everyone().ok();
+
+    // 1. Apply/release police ignore (CWantedComp + 0x14) strictly while open-carrying on foot.
     if decision.apply_police_ignore {
-        if !st.we_set_police_ignore && me.set_ignored_by_police(true).is_ok() {
-            st.we_set_police_ignore = true;
+        if needs_enable_reassert(Some(live_police), st.we_set_police_ignore) {
+            if me.set_ignored_by_police(true).is_ok() {
+                st.we_set_police_ignore = true;
+            }
         }
     } else if st.we_set_police_ignore {
         let _ = me.set_ignored_by_police(false);
         st.we_set_police_ignore = false;
     }
 
+    // 2. Apply/release AI perception ignore (CWantedComp + 0x10) strictly while open-carrying on foot.
     if decision.apply_everyone_ignore {
-        if !st.we_set_everyone_ignore && me.set_ignored_by_everyone(true).is_ok() {
-            st.we_set_everyone_ignore = true;
+        if needs_enable_reassert(live_everyone, st.we_set_everyone_ignore) {
+            if me.set_ignored_by_everyone(true).is_ok() {
+                st.we_set_everyone_ignore = true;
+            }
         }
     } else if st.we_set_everyone_ignore {
         let _ = me.set_ignored_by_everyone(false);
         st.we_set_everyone_ignore = false;
     }
 
+    // 3. Only clear a pure 1-star peaceful open-carry spike (NEVER clear at 0 stars — calling
+    //    `clear_wanted_level()` at 0 stars destroys active `CWantedIncident` investigations!).
     if decision.clear_one_star_spike {
         let _ = me.clear_wanted_level();
     }
+}
+
+fn combat_control_pressed(g: &Game<'_>, armed: bool, in_vehicle: bool) -> Option<HostileReason> {
+    if controls::pressed(g, CTRL_THROW_GRENADE) || controls::pressed(g, CTRL_DETONATE) {
+        return Some(HostileReason::Explosion);
+    }
+    if in_vehicle {
+        if controls::pressed(g, CTRL_VEH_ATTACK) || controls::pressed(g, CTRL_VEH_ATTACK2) {
+            return Some(HostileReason::FiredWeapon);
+        }
+        return None;
+    }
+    if armed && controls::pressed(g, controls::ATTACK) {
+        return Some(HostileReason::FiredWeapon);
+    }
+    if controls::pressed(g, CTRL_MELEE_LIGHT)
+        || controls::pressed(g, CTRL_MELEE_HEAVY)
+        || controls::pressed(g, CTRL_MELEE_ALT)
+    {
+        return Some(HostileReason::MeleeAttack);
+    }
+    None
+}
+
+/// Lightweight per-frame tick (`1 ms`) using exclusively `scrThread`-free VIper SDK calls:
+/// - Drops protection on frame 0 the instant a gunshot, throwable, melee, or vehicle attack occurs.
+/// - Drops owned flags on frame 0 the instant the player holsters or enters a vehicle.
+fn tick_fast_hostility(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
+    let Ok(me) = g.player() else {
+        return Ok(Flow::Continue);
+    };
+    if !me.is_alive() || me.ignored_by_police().is_err() {
+        return Ok(Flow::Continue);
+    }
+
+    let now = g.now_ms();
+    let fired_ms = me.last_fired_ms().unwrap_or(0);
+    let armed = me.is_armed().unwrap_or(false);
+    let in_vehicle = me.vehicle().ok().flatten().is_some();
+    let open_carrying = armed && !in_vehicle;
+
+    let mut st = state.borrow_mut();
+    if !st.config.enabled {
+        return Ok(Flow::Continue);
+    }
+
+    // Immediate frame-0 hostility check so shooting / grenades / attacks restore normal law with zero latency.
+    let mut hostile_reason = None;
+    if fired_ms != 0 && fired_ms != st.prev_last_fired_ms {
+        st.prev_last_fired_ms = fired_ms;
+        hostile_reason = Some(HostileReason::FiredWeapon);
+    } else if let Some(reason) = combat_control_pressed(g, armed, in_vehicle) {
+        hostile_reason = Some(reason);
+    }
+
+    if let Some(reason) = hostile_reason {
+        st.peaceful.record_hostile(now, reason);
+        let cfg = st.config;
+        let wanted = me.wanted_level().unwrap_or(0);
+        let decision = st.peaceful.evaluate(now, wanted, open_carrying, cfg);
+        st.last_decision = decision;
+        st.last_wanted_level = wanted;
+        apply_flags(g, &mut st, decision);
+        return Ok(Flow::Continue);
+    }
+
+    // If the player holstered or entered a vehicle while we still hold flags, drop them immediately.
+    if !open_carrying && (st.we_set_police_ignore || st.we_set_everyone_ignore) {
+        let cfg = st.config;
+        let wanted = me.wanted_level().unwrap_or(0);
+        let decision = st.peaceful.evaluate(now, wanted, false, cfg);
+        st.last_decision = decision;
+        st.last_wanted_level = wanted;
+        apply_flags(g, &mut st, decision);
+    }
+
+    Ok(Flow::Continue)
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -609,7 +743,7 @@ fn tick_open_carry(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
     let Ok(me) = g.player() else {
         return Ok(Flow::Continue);
     };
-    if !me.is_alive() {
+    if !me.is_alive() || me.ignored_by_police().is_err() {
         return Ok(Flow::Continue);
     }
 
@@ -620,12 +754,10 @@ fn tick_open_carry(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
     let fired_ms = me.last_fired_ms().unwrap_or(0);
     let aiming = g.is_aiming() || controls::pressed(g, controls::AIM);
     let attack_pressed = controls::pressed(g, controls::ATTACK);
-    let veh_speed = me
-        .vehicle()
-        .ok()
-        .flatten()
-        .and_then(|v| v.speed().ok())
-        .unwrap_or(0.0);
+    let veh = me.vehicle().ok().flatten();
+    let in_vehicle = veh.is_some();
+    let open_carrying = armed && !in_vehicle;
+    let veh_speed = veh.and_then(|v| v.speed().ok()).unwrap_or(0.0);
 
     let nearby = g.nearby_peds(CALM_RADIUS_M).unwrap_or_default();
 
@@ -661,13 +793,13 @@ fn tick_open_carry(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
             hostile_trigger = Some(HostileReason::FiredWeapon);
         }
 
-        // 2. Trigger pull while armed (restores normal law on the exact frame of firing).
-        if hostile_trigger.is_none() && armed && attack_pressed {
-            hostile_trigger = Some(HostileReason::FiredWeapon);
+        // 2. Armed trigger pull, throwable/detonate, melee, or vehicle attack.
+        if hostile_trigger.is_none() {
+            hostile_trigger = combat_control_pressed(g, armed, in_vehicle);
         }
 
         // 3. Unarmed melee attack right next to a ped.
-        if hostile_trigger.is_none() && !armed && attack_pressed && ped_in_melee_range {
+        if hostile_trigger.is_none() && !armed && !in_vehicle && attack_pressed && ped_in_melee_range {
             hostile_trigger = Some(HostileReason::MeleeAttack);
         }
 
@@ -687,7 +819,7 @@ fn tick_open_carry(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
         hostile_trigger = Some(HostileReason::AimedAtPed);
     }
 
-    // 6. Explosion near player.
+    // 6. Explosion near player (120 m covers thrown grenades & explosives).
     if hostile_trigger.is_none()
         && g.explosion_near(None, me_pos, EXPLOSION_CHECK_RADIUS_M)
             .unwrap_or(false)
@@ -702,7 +834,7 @@ fn tick_open_carry(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
             st.peaceful.record_hostile(now, reason);
         }
         let cfg = st.config;
-        let decision = st.peaceful.evaluate(now, wanted, cfg);
+        let decision = st.peaceful.evaluate(now, wanted, open_carrying, cfg);
         st.last_decision = decision;
         st.last_wanted_level = wanted;
         apply_flags(g, &mut st, decision);
@@ -786,6 +918,13 @@ impl OpenCarryMenu {
                 String::from("Normal Law"),
                 String::from("Open Carry Protection is turned off."),
             ),
+            StatusMode::Standby => (
+                String::from("Status: Standby (Holstered / In Vehicle)"),
+                String::from("Normal Law"),
+                String::from(
+                    "Normal law enforcement is active while unarmed or inside a vehicle. Draw a weapon on foot for Peaceful Open Carry.",
+                ),
+            ),
             StatusMode::Peaceful => (
                 String::from("Status: Peaceful Open Carry"),
                 format!("Calmed: {} (total {})", st.calmed_nearby, st.calmed_total),
@@ -830,7 +969,11 @@ impl OpenCarryMenu {
 impl MenuHandler for OpenCarryMenu {
     fn open(&mut self, g: &Game<'_>) -> Result<Page> {
         self.last_refresh_ms = g.now_ms();
-        Ok(Page::new(PAGE_MAIN, "VIper Open Carry v0.1.0", self.build_rows()))
+        Ok(Page::new(
+            PAGE_MAIN,
+            concat!("VIper Open Carry v", env!("CARGO_PKG_VERSION")),
+            self.build_rows(),
+        ))
     }
 
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
@@ -863,11 +1006,13 @@ impl MenuHandler for OpenCarryMenu {
                 }
                 ROW_BLOCK_911 => {
                     st.config.block_911 = !st.config.block_911;
-                    if !st.config.block_911 && st.we_set_police_ignore {
-                        if let Ok(me) = g.player() {
-                            let _ = me.set_ignored_by_police(false);
+                    if !st.config.block_911 {
+                        if st.we_set_police_ignore {
+                            if let Ok(me) = g.player() {
+                                let _ = me.set_ignored_by_police(false);
+                            }
+                            st.we_set_police_ignore = false;
                         }
-                        st.we_set_police_ignore = false;
                     }
                     Some(st.config)
                 }
@@ -940,7 +1085,11 @@ fn register(m: &mut Mod) {
             let mut st = s_start.borrow_mut();
             st.prev_last_fired_ms = me.last_fired_ms().unwrap_or(0);
         }
-        viper::log!("open-carry v0.1.0 started");
+        viper::log!("open-carry v{} started", env!("CARGO_PKG_VERSION"));
+        let s_frame = Rc::clone(&s_start);
+        g.every(FRAME_TICK_INTERVAL_MS, move |g| {
+            tick_fast_hostility(g, &s_frame)
+        });
         let s_tick = Rc::clone(&s_start);
         g.every(TICK_INTERVAL_MS, move |g| tick_open_carry(g, &s_tick));
         Ok(())
@@ -977,7 +1126,7 @@ fn register(m: &mut Mod) {
     m.on_unload(move |g| {
         let mut st = s_unload.borrow_mut();
         restore_player_flags(g, &mut st);
-        viper::log!("open-carry v0.1.0 unloaded cleanly");
+        viper::log!("open-carry v{} unloaded cleanly", env!("CARGO_PKG_VERSION"));
         Ok(())
     });
 }
@@ -991,11 +1140,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn peaceful_by_default_when_enabled_and_unwanted() {
+    fn peaceful_when_open_carrying_on_foot_and_standby_when_holstered_or_in_vehicle() {
         let cfg = OpenCarryConfig::default();
         let mut st = PeacefulState::default();
 
-        let dec = st.evaluate(1_000, 0, cfg);
+        // Unarmed or in vehicle -> Standby (normal law, no flags applied).
+        let standby = st.evaluate(1_000, 0, false, cfg);
+        assert_eq!(standby.mode, StatusMode::Standby);
+        assert!(!standby.apply_police_ignore);
+        assert!(!standby.apply_everyone_ignore);
+        assert!(!standby.calm_nearby_peds);
+        assert!(!standby.clear_one_star_spike);
+
+        // Armed on foot -> Peaceful open-carry protection active.
+        let dec = st.evaluate(1_500, 0, true, cfg);
         assert_eq!(dec.mode, StatusMode::Peaceful);
         assert!(dec.apply_police_ignore);
         assert!(dec.apply_everyone_ignore);
@@ -1012,14 +1170,14 @@ mod tests {
         };
         let mut st = PeacefulState::default();
 
-        let dec0 = st.evaluate(1_000, 0, cfg);
+        let dec0 = st.evaluate(1_000, 0, true, cfg);
         assert_eq!(dec0.mode, StatusMode::Disabled);
         assert!(!dec0.apply_police_ignore);
         assert!(!dec0.apply_everyone_ignore);
         assert!(!dec0.calm_nearby_peds);
         assert!(!dec0.clear_one_star_spike);
 
-        let dec1 = st.evaluate(2_000, 1, cfg);
+        let dec1 = st.evaluate(2_000, 1, true, cfg);
         assert_eq!(dec1.mode, StatusMode::Disabled);
         assert!(!dec1.clear_one_star_spike);
     }
@@ -1032,7 +1190,7 @@ mod tests {
         st.record_hostile(10_000, HostileReason::FiredWeapon);
 
         // Immediately after firing: hostile, 15s remaining.
-        let d1 = st.evaluate(10_000, 0, cfg);
+        let d1 = st.evaluate(10_000, 0, true, cfg);
         assert_eq!(d1.mode, StatusMode::Hostile);
         assert!(!d1.apply_police_ignore);
         assert!(!d1.apply_everyone_ignore);
@@ -1040,12 +1198,12 @@ mod tests {
         assert_eq!(d1.cooldown_remaining_ms, 15_000);
 
         // Halfway through cooldown: still hostile, 5s remaining.
-        let d2 = st.evaluate(20_000, 0, cfg);
+        let d2 = st.evaluate(20_000, 0, true, cfg);
         assert_eq!(d2.mode, StatusMode::Hostile);
         assert_eq!(d2.cooldown_remaining_ms, 5_000);
 
-        // At cooldown expiry (10_000 + 15_000): back to peaceful!
-        let d3 = st.evaluate(25_000, 0, cfg);
+        // At cooldown expiry (10_000 + 15_000) while open-carrying: back to peaceful!
+        let d3 = st.evaluate(25_000, 0, true, cfg);
         assert_eq!(d3.mode, StatusMode::Peaceful);
         assert!(d3.apply_police_ignore);
         assert!(d3.apply_everyone_ignore);
@@ -1061,30 +1219,40 @@ mod tests {
 
         // Player shoots someone at t=5_000 and gets 1 star at t=6_000.
         st.record_hostile(5_000, HostileReason::FiredWeapon);
-        let d1 = st.evaluate(6_000, 1, cfg);
+        let d1 = st.evaluate(6_000, 1, true, cfg);
         assert_eq!(d1.mode, StatusMode::Hostile);
         assert!(!d1.clear_one_star_spike);
         assert!(st.had_legit_wanted);
 
         // Even 30s later (past the 15s cooldown), while still wanted (1 star), NEVER clear!
-        let d2 = st.evaluate(35_000, 1, cfg);
+        let d2 = st.evaluate(35_000, 1, true, cfg);
         assert_eq!(d2.mode, StatusMode::Hostile);
         assert!(!d2.clear_one_star_spike);
         assert!(!d2.apply_police_ignore);
 
-        // Once the player evades police and wanted level returns to 0, peaceful resumes.
-        let d3 = st.evaluate(36_000, 0, cfg);
+        // Once the player evades police and wanted level returns to 0, peaceful resumes when armed on foot.
+        let d3 = st.evaluate(36_000, 0, true, cfg);
         assert_eq!(d3.mode, StatusMode::Peaceful);
         assert!(!st.had_legit_wanted);
     }
 
     #[test]
-    fn peaceful_one_star_open_carry_spike_is_cleared_when_block_911_on() {
+    fn one_star_spike_cleared_only_when_open_carrying_on_foot_never_in_vehicle_or_unarmed() {
         let cfg = OpenCarryConfig::default();
         let mut st = PeacefulState::default();
 
-        // Player is completely peaceful (no hostility), gets a 1-star open-carry report.
-        let d1 = st.evaluate(5_000, 1, cfg);
+        // Unarmed or in a vehicle: 1-star wanted is a real crime (e.g. carjacking / assault) — NEVER clear!
+        let d_unarmed = st.evaluate(4_000, 1, false, cfg);
+        assert_eq!(d_unarmed.mode, StatusMode::Hostile);
+        assert!(!d_unarmed.clear_one_star_spike);
+        assert!(!d_unarmed.apply_police_ignore);
+        assert!(st.had_legit_wanted);
+
+        // Clear legit wanted back to 0 first.
+        let _ = st.evaluate(4_500, 0, false, cfg);
+
+        // Armed on foot and completely peaceful: 1-star open-carry report IS cleared.
+        let d1 = st.evaluate(5_000, 1, true, cfg);
         assert_eq!(d1.mode, StatusMode::Peaceful);
         assert!(d1.clear_one_star_spike);
         assert!(d1.apply_police_ignore);
@@ -1094,7 +1262,7 @@ mod tests {
             block_911: false,
             ..Default::default()
         };
-        let d2 = st.evaluate(6_000, 1, cfg_no_911);
+        let d2 = st.evaluate(6_000, 1, true, cfg_no_911);
         assert_eq!(d2.mode, StatusMode::Hostile);
         assert!(!d2.clear_one_star_spike);
     }
@@ -1104,7 +1272,7 @@ mod tests {
         let cfg = OpenCarryConfig::default();
         let mut st = PeacefulState::default();
 
-        let d1 = st.evaluate(10_000, 2, cfg);
+        let d1 = st.evaluate(10_000, 2, true, cfg);
         assert_eq!(d1.mode, StatusMode::Hostile);
         assert!(!d1.clear_one_star_spike);
         assert!(!d1.apply_police_ignore);
@@ -1122,7 +1290,7 @@ mod tests {
             block_911: false,
             cooldown_idx: DEFAULT_COOLDOWN_IDX,
         };
-        let d1 = st.evaluate(1_000, 0, only_civs);
+        let d1 = st.evaluate(1_000, 0, true, only_civs);
         assert_eq!(d1.mode, StatusMode::Peaceful);
         assert!(!d1.apply_police_ignore);
         assert!(d1.apply_everyone_ignore);
@@ -1134,7 +1302,7 @@ mod tests {
             block_911: true,
             cooldown_idx: DEFAULT_COOLDOWN_IDX,
         };
-        let d2 = st.evaluate(2_000, 0, only_911);
+        let d2 = st.evaluate(2_000, 0, true, only_911);
         assert_eq!(d2.mode, StatusMode::Peaceful);
         assert!(d2.apply_police_ignore);
         assert!(!d2.apply_everyone_ignore);
@@ -1168,7 +1336,6 @@ mod tests {
         let cam_pos = Vec3::new(0.0, 0.0, 1.6);
         let cam_dir = Vec3::new(0.0, 1.0, 0.0);
 
-        // Clerk directly ahead at 8m (torso z ~ 1.45)
         let clerk_ahead = Vec3::new(0.0, 8.0, 1.0);
         assert!(is_in_aim_cone(
             cam_pos,
@@ -1178,7 +1345,6 @@ mod tests {
             AIM_CONE_MIN_COS
         ));
 
-        // Bystander 5m off to the right
         let bystander_side = Vec3::new(5.0, 8.0, 1.0);
         assert!(!is_in_aim_cone(
             cam_pos,
@@ -1188,7 +1354,6 @@ mod tests {
             AIM_CONE_MIN_COS
         ));
 
-        // Ped behind the player
         let ped_behind = Vec3::new(0.0, -5.0, 1.0);
         assert!(!is_in_aim_cone(
             cam_pos,
@@ -1205,25 +1370,31 @@ mod tests {
         let clerk = (0x1000usize, 1u32);
         let far_ped = (0x2000usize, 2u32);
 
-        // Initial baseline: no damage reported.
         assert!(!tracker.update_and_detect_damage(
             &[(clerk, 200.0, true, 2.0), (far_ped, 200.0, true, 30.0)],
             false,
             0.0,
         ));
 
-        // Far ped hurt by something unrelated while player isn't attacking: NOT hostile.
         assert!(!tracker.update_and_detect_damage(
             &[(clerk, 200.0, true, 2.0), (far_ped, 150.0, true, 30.0)],
             false,
             0.0,
         ));
 
-        // Nearby clerk loses health within melee range: hostile!
         assert!(tracker.update_and_detect_damage(
             &[(clerk, 170.0, true, 2.0), (far_ped, 150.0, true, 30.0)],
             false,
             0.0,
         ));
+    }
+
+    #[test]
+    fn reassert_helper_reapplies_when_game_clears_flag() {
+        assert!(needs_enable_reassert(Some(false), false));
+        assert!(needs_enable_reassert(Some(true), false));
+        assert!(!needs_enable_reassert(Some(true), true));
+        assert!(needs_enable_reassert(Some(false), true));
+        assert!(needs_enable_reassert(None, true));
     }
 }

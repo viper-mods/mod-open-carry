@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.1.7
+- Stable release of v0.1.7-beta.3 (tester-confirmed: wanted stars and police investigations stay intact alongside Open Carry / Police Response Time). No code changes from v0.1.7-beta.3.
+
+## v0.1.7-beta.3
+
+- **Fixed: Open Carry suppressing real wanted levels ("no stars at all") and aborting active police investigations (reported by Sean Diaz Tech).**
+  - Removed the per-frame `max_wanted_level = 0` clamp introduced in `v0.1.7-beta.1`/`.2` — real crimes (grenades, explosions, carjacking, murder, 2+ star crimes) now always raise wanted stars normally in GTA VI.
+  - Removed the `me.clear_wanted_level()` call when transitioning back to Peaceful at 0 stars, which previously executed `WANTED_SET_LEVEL(ped, 0, 1, 1, 1)` and destroyed active `CWantedIncident` investigations and search areas.
+  - Scoped peaceful open-carry flags (`ignored_by_police`, `ignored_by_everyone`, and 1-star open-carry spike clearing) strictly to when the player is **actually open-carrying on foot (`armed && !in_vehicle`)**; while unarmed or inside a vehicle, Open Carry immediately enters **Standby (Normal Law)** and releases all flags on frame 0.
+  - Expanded explosion hostility detection radius from `35 m` to `120 m` and added frame-0 detection for throwable, detonate, melee, and vehicle-attack controls (`INPUT_THROW_GRENADE`, `INPUT_DETONATE`, `INPUT_MELEE_ATTACK_*`, `INPUT_VEH_ATTACK*`).
+
+## v0.1.7-beta.2
+
+- **Fixed: 100% crash on load (`0xc0000005` at game RVA `0x1c03384`, read `NULL + 0x248`).**
+  - Removed raw `call_by_hash` calls to `PLAYER::PLAYER_ID` (which dereferences `scrThread` TLS on VIper's home thread where no script thread is active) as well as unverified `PLAYER::SET_POLICE_IGNORE_PLAYER`, `PLAYER::SET_DISPATCH_COPS_FOR_PLAYER`, and `EVENT::SUPPRESS_*_NEXT_FRAME` script natives.
+  - Uses exclusively VIper's verified, `scrThread`-free typed SDK APIs (`g.set_max_wanted_level(0)`, continuously re-asserted `me.set_ignored_by_police(true)` / `me.set_ignored_by_everyone(true)`, and `me.clear_wanted_level()`), guarded by live `CWantedComp` readiness (`me.ignored_by_police().is_ok()`), plus a 1 ms fast tick for frame-0 hostility restoration and `max_wanted_level` clamping.
+
+## v0.1.7-beta.1
+
+- **Fixed: cops tagging/busting the player for open-carrying weapons.**
+  - Clamps `max_wanted_level` to `0` while peaceful (blocking `edx != 0` unignorable crime flags and APB/recognition spikes that bypass `CWantedComp + 0x14` bit `0x20`), restoring the previous max wanted level (`6`) on the exact frame of any hostile action, toggle-off, or unload.
+  - Continuously re-asserts `ignored_by_police`, `ignored_by_everyone`, `PLAYER::SET_POLICE_IGNORE_PLAYER(pid, true)`, and `PLAYER::SET_DISPATCH_COPS_FOR_PLAYER(pid, false)` when game scripts reset them, instead of latching them only once.
+  - Adds a lightweight per-frame tick (`1 ms`) that calls `EVENT::SUPPRESS_SHOCKING_EVENTS_NEXT_FRAME` and `EVENT::SUPPRESS_AGITATION_EVENTS_NEXT_FRAME` while peaceful to stop `EVENT_SHOCKING_VISIBLE_WEAPON` and cop agitation/confrontation before officers react — while dropping all protection on frame 0 if you fire, aim at a ped, melee, damage someone, or cause an explosion.
+  - Wipes residual APB/recognition state once when cleanly entering peaceful mode at 0 stars.
+- **Updated VIper SDK to `4e6f1473` (`v0.3.12`)** for Scaleform menu fixes and per-mod logging.
+
 ## v0.1.6
 
 - **Fixed: double presses in mod menus.** With several mods installed, one tap of an arrow key,
