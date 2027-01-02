@@ -20,7 +20,7 @@
 extern crate alloc;
 
 mod carry;
-use carry::Carry;
+use carry::{Carry, HeldWeapon};
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -34,7 +34,7 @@ use viper::controls;
 use viper::events::GameEvent;
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
 use viper::query::Hits;
-use viper::{Flow, Game, Mod, Ped, Result, TaskKind, Vec3};
+use viper::{Error, Flow, Game, Mod, Ped, Result, TaskKind, Vec3, Weapon};
 use viper_rt::command::Args;
 
 #[cfg(not(test))]
@@ -79,8 +79,15 @@ const AIM_CHECK_RANGE_M: f32 = 55.0;
 const AIM_CONE_MIN_COS: f32 = 0.990;
 /// Maximum range (m) for aim-cone fallback check.
 const AIM_CONE_MAX_DIST_M: f32 = 30.0;
-/// Radius (m) around the player within which an explosion counts as hostile (covers thrown grenades & RPGs).
-const EXPLOSION_CHECK_RADIUS_M: f32 = 120.0;
+/// Radius (m) around the player within which an explosion counts as hostile
+/// (covers thrown grenades, remote C4/sticky bombs, proximity mines, RPGs, and sniped gas tanks).
+const EXPLOSION_CHECK_RADIUS_M: f32 = 250.0;
+/// Duration (ms) after planting/throwing a throwable explosive during which normal law stays
+/// active so remote C4 / proximity mine lures trigger crimes cleanly on detonation.
+const PLANTED_EXPLOSIVE_WINDOW_MS: u64 = 120_000;
+/// Minimum elapsed time (ms) after planting before a detected explosion clears the planted hold
+/// (handing off cleanly to the normal post-explosion cooldown + active `CWantedIncident` guard).
+const EXPLOSION_CLEARS_PLANTED_AFTER_MS: u64 = 1_000;
 
 /// Extra combat/throwable controls checked on frame 0 alongside `controls::ATTACK`.
 const CTRL_THROW_GRENADE: controls::Control = controls::Control::named("INPUT_THROW_GRENADE");
@@ -120,6 +127,17 @@ const NATIVE_IS_PED_HUMAN: u64 = 0x566D_8862_467F_F9E2;
 /// `(Handle ped, i32 taskType) -> bool` (`game_scarlett_master.exe` RVA `0x044BEC30`):
 /// true when `taskType` is currently active in the ped's `CQueriableInterface`.
 const NATIVE_GET_IS_TASK_ACTIVE: u64 = 0x3855_BEAA_4F89_FCCE;
+/// `(Handle ped, u32 regionSlot, bool includeInactive) -> i32` (`game_scarlett_master.exe`
+/// RVA `0x03E88160`, `LAW::_GET_WANTED_INCIDENT_FOR_PED`):
+/// returns the active `CWantedIncident` ID in `CIncidentPool` (`>= 0` if active, `-1` if none).
+/// Verified `scrThread`-free on VIper's home thread (`viper_police_response.dll`).
+const NATIVE_GET_WANTED_INCIDENT_FOR_PED: u64 = 0xC608_3B9E_AAA4_6238;
+
+/// Number of regional wanted/APB incident slots in `CWantedComp + 0x56f0`.
+const WANTED_INCIDENT_SLOTS: u32 = 3;
+/// `CWantedComp + 0x5F28` (i32 wanted points/heat), pinned immediately before
+/// `WANTED_CURRENT_LEVEL` (`0x5F2C`) by `WANTED_LEVEL_READ` in `viper-layout`.
+const WANTED_POINTS_OFFSET: usize = viper_rt::layout::game::WANTED_CURRENT_LEVEL - 4;
 
 /// Verified GTA VI 1.0.2.1 AI task type ID for `CTaskFlee` (`TASK_FLEE_ENTITY` / `TASK_FLEE_COORD`).
 const TASK_TYPE_FLEE: i32 = 207;
@@ -176,6 +194,8 @@ enum HostileReason {
     MeleeAttack,
     DamagedPed,
     Explosion,
+    PlantedExplosive,
+    LawIncident,
     WantedActive,
 }
 
@@ -188,6 +208,8 @@ impl HostileReason {
             Self::MeleeAttack => "Melee Attack",
             Self::DamagedPed => "Damaged Ped",
             Self::Explosion => "Explosion",
+            Self::PlantedExplosive => "Planted Explosive",
+            Self::LawIncident => "Law Investigation",
             Self::WantedActive => "Wanted Crime",
         }
     }
@@ -207,7 +229,6 @@ struct ProtectionDecision {
     apply_police_ignore: bool,
     apply_everyone_ignore: bool,
     calm_nearby_peds: bool,
-    clear_one_star_spike: bool,
     cooldown_remaining_ms: u64,
 }
 
@@ -218,7 +239,6 @@ impl ProtectionDecision {
             apply_police_ignore: false,
             apply_everyone_ignore: false,
             calm_nearby_peds: false,
-            clear_one_star_spike: false,
             cooldown_remaining_ms: 0,
         }
     }
@@ -229,7 +249,6 @@ impl ProtectionDecision {
             apply_police_ignore: false,
             apply_everyone_ignore: false,
             calm_nearby_peds: false,
-            clear_one_star_spike: false,
             cooldown_remaining_ms: 0,
         }
     }
@@ -240,24 +259,163 @@ impl ProtectionDecision {
             apply_police_ignore: false,
             apply_everyone_ignore: false,
             calm_nearby_peds: false,
-            clear_one_star_spike: false,
             cooldown_remaining_ms,
+        }
+    }
+
+    const fn peaceful(apply_police_ignore: bool, apply_everyone_ignore: bool) -> Self {
+        Self {
+            mode: StatusMode::Peaceful,
+            apply_police_ignore,
+            apply_everyone_ignore,
+            calm_nearby_peds: apply_everyone_ignore,
+            cooldown_remaining_ms: 0,
         }
     }
 }
 
-/// Returns true if a desired `true` flag needs to be written (either we haven't set it yet,
-/// or the live game state was cleared by a script/transition).
-const fn needs_enable_reassert(current_live: Option<bool>, we_own: bool) -> bool {
-    !we_own || !matches!(current_live, Some(true))
+/// Ownership-safe action for writing a shared player flag (`ignored_by_police` / `ignored_by_everyone`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlagAction {
+    /// Leave live game flag untouched and preserve current ownership.
+    Keep,
+    /// Write `true` and claim ownership (`we_own = true`).
+    EnableAndOwn,
+    /// Write `false` and release ownership (`we_own = false`).
+    DisableAndRelease,
+}
+
+/// Reconciles our desired flag state against the live game flag and ownership tracking.
+///
+/// Key safety invariant: if another mod (such as Police Response Time during its countdown,
+/// Trainer Never Wanted, or a mission script) already set the flag to `true` while `we_own` is
+/// `false`, we NEVER hijack ownership and NEVER clear that mod's flag later.
+const fn reconcile_flag(
+    want_enable: bool,
+    current_live: Option<bool>,
+    we_own: bool,
+) -> FlagAction {
+    if want_enable {
+        match (we_own, current_live) {
+            (true, Some(true)) => FlagAction::Keep,
+            (true, _) => FlagAction::EnableAndOwn,
+            (false, Some(true)) => FlagAction::Keep,
+            (false, Some(false)) => FlagAction::EnableAndOwn,
+            (false, None) => FlagAction::Keep,
+        }
+    } else if we_own {
+        FlagAction::DisableAndRelease
+    } else {
+        FlagAction::Keep
+    }
+}
+
+/// Tracks explosive/throwable ammo drops so planting C4, proximity mines, or throwing grenades
+/// is detected reliably even if the button tap occurs between VIper hook ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrackedExplosive {
+    hash: u32,
+    group: u32,
+    ammo: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ExplosiveTracker {
+    held: Option<TrackedExplosive>,
+    planted_at_ms: Option<u64>,
+    planted_until_ms: Option<u64>,
+}
+
+impl ExplosiveTracker {
+    fn reset(&mut self) {
+        self.held = None;
+        self.planted_at_ms = None;
+        self.planted_until_ms = None;
+    }
+
+    fn is_tracking(&self) -> bool {
+        self.held.is_some() || self.planted_until_ms.is_some()
+    }
+
+    fn planted_remaining_ms(&self, now_ms: u64) -> u64 {
+        match self.planted_until_ms {
+            Some(until) => until.saturating_sub(now_ms),
+            None => 0,
+        }
+    }
+
+    fn record_deploy(&mut self, now_ms: u64, group: u32) -> HostileReason {
+        if group == carry::GROUP_THROWN {
+            self.planted_at_ms = Some(now_ms);
+            self.planted_until_ms = Some(now_ms.saturating_add(PLANTED_EXPLOSIVE_WINDOW_MS));
+            HostileReason::PlantedExplosive
+        } else {
+            HostileReason::Explosion
+        }
+    }
+
+    /// Updates tracked held explosive state and returns a hostile reason if ammo dropped
+    /// (including when throwing the very last grenade/C4/mine out of inventory).
+    fn update(
+        &mut self,
+        now_ms: u64,
+        current: Option<TrackedExplosive>,
+        mut check_prev_ammo: impl FnMut(u32) -> Option<u32>,
+    ) -> Option<HostileReason> {
+        if let Some(until) = self.planted_until_ms {
+            if now_ms >= until {
+                self.planted_at_ms = None;
+                self.planted_until_ms = None;
+            }
+        }
+
+        let mut deployed = None;
+        match (self.held, current) {
+            (Some(prev), Some(cur)) if prev.hash == cur.hash => {
+                if cur.ammo < prev.ammo {
+                    deployed = Some(self.record_deploy(now_ms, cur.group));
+                }
+                self.held = Some(cur);
+            }
+            (Some(prev), Some(cur)) => {
+                if check_prev_ammo(prev.hash).is_some_and(|a| a < prev.ammo) {
+                    deployed = Some(self.record_deploy(now_ms, prev.group));
+                }
+                self.held = Some(cur);
+            }
+            (Some(prev), None) => {
+                if check_prev_ammo(prev.hash).is_some_and(|a| a < prev.ammo) {
+                    deployed = Some(self.record_deploy(now_ms, prev.group));
+                }
+                self.held = None;
+            }
+            (None, Some(cur)) => {
+                self.held = Some(cur);
+            }
+            (None, None) => {}
+        }
+
+        deployed
+    }
+
+    /// Called when an actual explosion is detected in the world: if a throwable trap was planted
+    /// at least `EXPLOSION_CLEARS_PLANTED_AFTER_MS` ago, clear the long planted hold so the normal
+    /// post-explosion cooldown + active `CWantedIncident` guard govern recovery.
+    fn note_explosion(&mut self, now_ms: u64) {
+        if let Some(planted_at) = self.planted_at_ms {
+            if now_ms.saturating_sub(planted_at) >= EXPLOSION_CLEARS_PLANTED_AFTER_MS {
+                self.planted_at_ms = None;
+                self.planted_until_ms = None;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 struct PeacefulState {
     last_hostile_ms: Option<u64>,
     last_reason: HostileReason,
-    /// True once a real (non-open-carry) wanted level is observed; prevents clearing wanted
-    /// stars until the player loses the cops legitimately and wanted level returns to 0.
+    /// True while a wanted level or active `CWantedIncident` is observed.
     had_legit_wanted: bool,
 }
 
@@ -289,70 +447,55 @@ impl PeacefulState {
         }
     }
 
-    fn is_cooldown_clear(&self, now_ms: u64, cooldown_ms: u64) -> bool {
-        self.cooldown_remaining_ms(now_ms, cooldown_ms) == 0
-    }
-
     /// Evaluates whether peaceful open-carry protection should be active right now.
     ///
     /// Invariants:
     /// - When `config.enabled == false`, protection is always off (normal law).
-    /// - Any wanted level >= 2 is always a real crime — never cleared, marks hostile.
-    /// - A 1-star wanted level is ONLY treated as a non-violent open-carry spike and cleared
-    ///   when `open_carrying` (in hand or visibly slung on foot), `config.block_911` is on, `!had_legit_wanted`,
-    ///   AND the post-combat cooldown is completely clear.
-    /// - When `!open_carrying` (no qualifying carry or inside a vehicle), Open Carry stays in `Standby`
-    ///   so normal GTA VI law & police dispatch are never suppressed.
-    /// - Never clamps `max_wanted_level` to 0 and never clears wanted at 0 stars (preserving
-    ///   in-progress police investigations and other mods' dispatch timers).
+    /// - ANY wanted level (`>= 1`) is NEVER cleared: Open Carry drops all flags immediately and
+    ///   stays in `Hostile` until stars return to `0`, all `CWantedIncident` slots clear, and
+    ///   the post-combat cooldown expires.
+    /// - ANY active `CWantedIncident` (even at `0` stars during police investigation / dispatch)
+    ///   keeps Open Carry in `Hostile` so arriving officers and witnesses are never blinded.
+    /// - ANY live planted throwable explosive keeps Open Carry in `Hostile` so remote C4 /
+    ///   proximity mine detonations register normal crimes on frame 0.
+    /// - When `!open_carrying` (no qualifying firearm in hand or visibly slung on back, inside a
+    ///   vehicle, or holding a throwable/heavy explosive), Open Carry stays in `Standby`.
     fn evaluate(
         &mut self,
         now_ms: u64,
         wanted_level: u32,
+        has_active_incident: bool,
+        planted_remaining_ms: u64,
         open_carrying: bool,
         config: OpenCarryConfig,
     ) -> ProtectionDecision {
         if !config.enabled {
-            if wanted_level > 0 {
-                self.had_legit_wanted = true;
-            } else {
-                self.had_legit_wanted = false;
-            }
+            self.had_legit_wanted = wanted_level > 0 || has_active_incident;
             return ProtectionDecision::disabled();
         }
 
         let cooldown_ms = config.cooldown_ms();
 
-        if wanted_level >= 2 {
+        if wanted_level >= 1 {
             self.had_legit_wanted = true;
             self.record_hostile(now_ms, HostileReason::WantedActive);
             return ProtectionDecision::hostile(cooldown_ms);
         }
 
-        if wanted_level == 1 {
-            let clean = open_carrying
-                && !self.had_legit_wanted
-                && self.is_cooldown_clear(now_ms, cooldown_ms);
-            if clean && config.block_911 {
-                return ProtectionDecision {
-                    mode: StatusMode::Peaceful,
-                    apply_police_ignore: true,
-                    apply_everyone_ignore: config.calm_civilians,
-                    calm_nearby_peds: config.calm_civilians,
-                    clear_one_star_spike: true,
-                    cooldown_remaining_ms: 0,
-                };
-            }
-            // Real crime (unarmed, in vehicle, after hostility, or block_911 off) — never clear!
+        if has_active_incident {
             self.had_legit_wanted = true;
-            let remaining = self.cooldown_remaining_ms(now_ms, cooldown_ms);
-            return ProtectionDecision::hostile(remaining);
+            self.record_hostile(now_ms, HostileReason::LawIncident);
+            return ProtectionDecision::hostile(cooldown_ms);
         }
 
-        // wanted_level == 0
+        // wanted_level == 0 && !has_active_incident
         self.had_legit_wanted = false;
-        let remaining = self.cooldown_remaining_ms(now_ms, cooldown_ms);
+        let cooldown_rem = self.cooldown_remaining_ms(now_ms, cooldown_ms);
+        let remaining = cooldown_rem.max(planted_remaining_ms);
         if remaining > 0 {
+            if cooldown_rem == 0 && planted_remaining_ms > 0 {
+                self.last_reason = HostileReason::PlantedExplosive;
+            }
             return ProtectionDecision::hostile(remaining);
         }
 
@@ -361,14 +504,7 @@ impl PeacefulState {
             return ProtectionDecision::standby();
         }
 
-        ProtectionDecision {
-            mode: StatusMode::Peaceful,
-            apply_police_ignore: config.block_911,
-            apply_everyone_ignore: config.calm_civilians,
-            calm_nearby_peds: config.calm_civilians,
-            clear_one_star_spike: false,
-            cooldown_remaining_ms: 0,
-        }
+        ProtectionDecision::peaceful(config.block_911, config.calm_civilians)
     }
 }
 
@@ -472,6 +608,10 @@ struct OpenCarryState {
     calmed_keys: BTreeSet<EntityKey>,
     /// Nearby ped health tracker for damage/kill detection.
     ped_health: PedHealthTracker,
+    /// Held/planted explosive tracker for grenades, C4/sticky bombs, mines, and launchers.
+    explosives: ExplosiveTracker,
+    /// Previous `CWantedComp + 0x5F28` wanted-points reading (detects sub-star crime heat spikes).
+    prev_wanted_points: Option<i32>,
     /// Last evaluated decision (for menu live status readout & per-frame suppression).
     last_decision: ProtectionDecision,
     last_carry: Carry,
@@ -493,6 +633,8 @@ impl Default for OpenCarryState {
             calmed_nearby: 0,
             calmed_keys: BTreeSet::new(),
             ped_health: PedHealthTracker::default(),
+            explosives: ExplosiveTracker::default(),
+            prev_wanted_points: None,
             last_decision: ProtectionDecision::disabled(),
             last_carry: Carry::Unavailable,
             last_log: None,
@@ -501,7 +643,7 @@ impl Default for OpenCarryState {
     }
 }
 
-// Exclude the running timer and transient one-star spike so neither spams the log.
+// Exclude the running countdown timer so it does not spam the log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StatusLog {
     mode: StatusMode,
@@ -512,6 +654,17 @@ struct StatusLog {
 }
 
 impl OpenCarryState {
+    fn note_wanted_points(&mut self, points: Option<i32>) -> bool {
+        let rose = match (self.prev_wanted_points, points) {
+            (Some(prev), Some(cur)) => cur > prev && cur > 0,
+            _ => false,
+        };
+        if points.is_some() {
+            self.prev_wanted_points = points;
+        }
+        rose
+    }
+
     fn report(&mut self, decision: ProtectionDecision, carry: Carry, wanted: u32) {
         if let Some(status) = self.update_status(decision, carry, wanted) {
             viper::log!(
@@ -554,18 +707,22 @@ impl OpenCarryState {
         (self.last_log.replace(status) != Some(status)).then_some(status)
     }
 
-    fn decide(&mut self, now: u64, wanted: u32, carry: Carry) -> ProtectionDecision {
-        // Never interpret a star already present on entry, a switch or a
-        // settings change as a report caused by this protected carry.
-        if wanted == 1
-            && (self.last_decision.mode != StatusMode::Peaceful
-                || self.last_carry != carry
-                || !self.we_set_police_ignore)
-        {
-            self.peaceful.had_legit_wanted = true;
-        }
-        self.peaceful
-            .evaluate(now, wanted, carry.active(), self.config)
+    fn decide(
+        &mut self,
+        now: u64,
+        wanted: u32,
+        has_active_incident: bool,
+        carry: Carry,
+    ) -> ProtectionDecision {
+        let planted_rem = self.explosives.planted_remaining_ms(now);
+        self.peaceful.evaluate(
+            now,
+            wanted,
+            has_active_incident,
+            planted_rem,
+            carry.active(),
+            self.config,
+        )
     }
 
     fn disable(&mut self, g: &Game<'_>) {
@@ -654,6 +811,64 @@ fn is_ped_fleeing(g: &Game<'_>, ped: &Ped<'_>) -> bool {
         .is_ok_and(|t| t.status(g).is_active())
 }
 
+/// Returns `true` if any of the player's 3 regional `CWantedComp` incident slots currently has
+/// an active `CWantedIncident` (e.g. investigating cops, dispatched units, or active pursuit,
+/// even while `wanted_level() == 0`).
+fn has_active_wanted_incident(g: &Game<'_>, me: &Ped<'_>) -> bool {
+    let Ok(h) = me.handle() else { return false };
+    for slot in 0..WANTED_INCIDENT_SLOTS {
+        let mut a = Args::new();
+        a.handle(h).u32(slot).bool(false);
+        // SAFETY: Verified GTA VI 1.0.2.1 native `LAW::_GET_WANTED_INCIDENT_FOR_PED`
+        // `(Handle, u32, bool) -> i32`, `scrThread`-free (verified in `viper_police_response.dll`).
+        if unsafe { g.call_by_hash(NATIVE_GET_WANTED_INCIDENT_FOR_PED, &a, 1) }
+            .is_some_and(|r| r.i32() >= 0)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reads `CWantedComp + 0x5F28` (raw wanted points / crime heat) directly from the player's
+/// live wanted component. Returns `None` if unavailable.
+fn read_wanted_points(me: &Ped<'_>) -> Option<i32> {
+    let addr = me.address();
+    if addr == 0 {
+        return None;
+    }
+    // SAFETY: Caller verified `me.is_alive()` and `me.ignored_by_police().is_ok()` (live
+    // `CWantedComp`). `WANTED_POINTS_OFFSET` (`0x5F28`) is pinned by `WANTED_LEVEL_READ`.
+    let comp = unsafe { viper_rt::engine::wanted_component(addr) };
+    if comp == 0 {
+        return None;
+    }
+    Some(unsafe { viper_rt::engine::rd::<i32>(comp + WANTED_POINTS_OFFSET) })
+}
+
+fn sample_explosive_tracker(
+    me: &Ped<'_>,
+    held: Option<HeldWeapon>,
+    tracker: &mut ExplosiveTracker,
+    now: u64,
+) -> Option<HostileReason> {
+    let current = held.filter(|h| h.is_explosive()).and_then(|h| {
+        let ammo = me.ammo(Weapon::from_hash(h.hash)).ok()?;
+        Some(TrackedExplosive {
+            hash: h.hash,
+            group: h.group,
+            ammo,
+        })
+    });
+    tracker.update(now, current, |prev_hash| {
+        match me.ammo(Weapon::from_hash(prev_hash)) {
+            Ok(a) => Some(a),
+            Err(Error::NotFound) => Some(0),
+            Err(_) => None,
+        }
+    })
+}
+
 // -------------------------------------------------------------------------------------------------
 // Protection Application & Clean Restoration (100% scrThread-free VIper SDK calls)
 // -------------------------------------------------------------------------------------------------
@@ -683,53 +898,77 @@ fn apply_flags(g: &Game<'_>, st: &mut OpenCarryState, decision: ProtectionDecisi
     };
     let live_everyone = me.ignored_by_everyone().ok();
 
-    // 1. Apply/release police ignore (CWantedComp + 0x14) strictly while open-carrying on foot.
-    if decision.apply_police_ignore {
-        if needs_enable_reassert(Some(live_police), st.we_set_police_ignore) {
+    // 1. Apply/release police ignore (CWantedComp + 0x14) with external-ownership hygiene.
+    match reconcile_flag(
+        decision.apply_police_ignore,
+        Some(live_police),
+        st.we_set_police_ignore,
+    ) {
+        FlagAction::EnableAndOwn => {
             if me.set_ignored_by_police(true).is_ok() {
                 st.we_set_police_ignore = true;
             }
         }
-    } else if st.we_set_police_ignore {
-        let _ = me.set_ignored_by_police(false);
-        st.we_set_police_ignore = false;
+        FlagAction::DisableAndRelease => {
+            let _ = me.set_ignored_by_police(false);
+            st.we_set_police_ignore = false;
+        }
+        FlagAction::Keep => {}
     }
 
-    // 2. Apply/release AI perception ignore (CWantedComp + 0x10) strictly while open-carrying on foot.
-    if decision.apply_everyone_ignore {
-        if needs_enable_reassert(live_everyone, st.we_set_everyone_ignore) {
+    // 2. Apply/release AI perception ignore (CWantedComp + 0x10) with external-ownership hygiene.
+    match reconcile_flag(
+        decision.apply_everyone_ignore,
+        live_everyone,
+        st.we_set_everyone_ignore,
+    ) {
+        FlagAction::EnableAndOwn => {
             if me.set_ignored_by_everyone(true).is_ok() {
                 st.we_set_everyone_ignore = true;
             }
         }
-    } else if st.we_set_everyone_ignore {
-        let _ = me.set_ignored_by_everyone(false);
-        st.we_set_everyone_ignore = false;
+        FlagAction::DisableAndRelease => {
+            let _ = me.set_ignored_by_everyone(false);
+            st.we_set_everyone_ignore = false;
+        }
+        FlagAction::Keep => {}
     }
 
-    // 3. Only clear a pure 1-star peaceful open-carry spike (NEVER clear at 0 stars — calling
-    //    `clear_wanted_level()` at 0 stars destroys active `CWantedIncident` investigations!).
-    if decision.clear_one_star_spike && me.wanted_level() == Ok(1) {
-        let _ = me.clear_wanted_level();
-    }
+    // Never call `me.clear_wanted_level()` here: wiping wanted level destroys active
+    // `CWantedIncident` investigations and cancels real 1-star crimes & Police Response Time holds.
 }
 
-fn combat_control_pressed(g: &Game<'_>, armed: bool, in_vehicle: bool) -> Option<HostileReason> {
-    if controls::pressed(g, CTRL_THROW_GRENADE) || controls::pressed(g, CTRL_DETONATE) {
+fn control_active(g: &Game<'_>, ctrl: controls::Control) -> bool {
+    controls::pressed(g, ctrl)
+        || controls::just_pressed(g, ctrl)
+        || controls::just_released(g, ctrl)
+}
+
+fn combat_control_pressed(
+    g: &Game<'_>,
+    armed: bool,
+    in_vehicle: bool,
+    explosive_in_hand: bool,
+) -> Option<HostileReason> {
+    if control_active(g, CTRL_THROW_GRENADE) || control_active(g, CTRL_DETONATE) {
         return Some(HostileReason::Explosion);
     }
     if in_vehicle {
-        if controls::pressed(g, CTRL_VEH_ATTACK) || controls::pressed(g, CTRL_VEH_ATTACK2) {
+        if control_active(g, CTRL_VEH_ATTACK) || control_active(g, CTRL_VEH_ATTACK2) {
             return Some(HostileReason::FiredWeapon);
         }
         return None;
     }
-    if armed && controls::pressed(g, controls::ATTACK) {
-        return Some(HostileReason::FiredWeapon);
+    if (armed || explosive_in_hand) && control_active(g, controls::ATTACK) {
+        return Some(if explosive_in_hand {
+            HostileReason::Explosion
+        } else {
+            HostileReason::FiredWeapon
+        });
     }
-    if controls::pressed(g, CTRL_MELEE_LIGHT)
-        || controls::pressed(g, CTRL_MELEE_HEAVY)
-        || controls::pressed(g, CTRL_MELEE_ALT)
+    if control_active(g, CTRL_MELEE_LIGHT)
+        || control_active(g, CTRL_MELEE_HEAVY)
+        || control_active(g, CTRL_MELEE_ALT)
     {
         return Some(HostileReason::MeleeAttack);
     }
@@ -737,8 +976,10 @@ fn combat_control_pressed(g: &Game<'_>, armed: bool, in_vehicle: bool) -> Option
 }
 
 /// Lightweight per-frame tick (`1 ms`) using exclusively `scrThread`-free VIper SDK calls:
-/// - Drops protection on frame 0 the instant a gunshot, throwable, melee, or vehicle attack occurs.
+/// - Drops protection on frame 0 the instant a gunshot, explosion, planted explosive, active
+///   `CWantedIncident`, wanted-points rise, throwable equip, melee, or vehicle attack occurs.
 /// - Drops owned flags on frame 0 the instant the player stops carrying or enters a vehicle.
+/// - Cleanly re-asserts owned flags while genuinely peaceful so script resets leave zero gap.
 fn tick_fast_hostility(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
     let Ok(me) = g.player() else {
         return Ok(Flow::Continue);
@@ -757,39 +998,88 @@ fn tick_fast_hostility(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
         return Ok(Flow::Continue);
     }
 
-    // Immediate frame-0 hostility check so shooting / grenades / attacks restore normal law with zero latency.
+    let wanted = me.wanted_level().unwrap_or(0);
+    let points_rose = st.note_wanted_points(read_wanted_points(&me));
+    let unarmed_attack = !armed && !in_vehicle && control_active(g, controls::ATTACK);
+    let actively_protecting = st.last_decision.mode == StatusMode::Peaceful
+        || st.we_set_police_ignore
+        || st.we_set_everyone_ignore;
+    let tracking_explosives = st.explosives.is_tracking();
+
     let mut hostile_reason = None;
     if fired_ms != 0 && fired_ms != st.prev_last_fired_ms {
         st.prev_last_fired_ms = fired_ms;
         hostile_reason = Some(HostileReason::FiredWeapon);
-    } else if let Some(reason) = combat_control_pressed(g, armed, in_vehicle) {
-        hostile_reason = Some(reason);
+    } else if points_rose {
+        hostile_reason = Some(HostileReason::WantedActive);
     }
 
-    let wanted = me.wanted_level().unwrap_or(0);
-    let unarmed_attack = !armed && !in_vehicle && controls::pressed(g, controls::ATTACK);
+    // Fast path when idle/hostile with nothing to drop or track on this frame.
     if hostile_reason.is_none()
         && !unarmed_attack
-        && st.last_decision.mode != StatusMode::Peaceful
+        && !actively_protecting
+        && !tracking_explosives
+        && !armed
         && wanted == 0
     {
         return Ok(Flow::Continue);
     }
-    let carry = carry::detect(g, &me, armed, in_vehicle, st.config.slung_long_guns);
+
+    let (carry, held) = carry::detect(g, &me, armed, in_vehicle, st.config.slung_long_guns);
+    let explosive_in_hand = matches!(carry, Carry::ExplosiveInHand);
+
+    if let Some(reason) = sample_explosive_tracker(&me, held, &mut st.explosives, now) {
+        hostile_reason.get_or_insert(reason);
+    }
+
+    if hostile_reason.is_none() {
+        hostile_reason = combat_control_pressed(g, armed, in_vehicle, explosive_in_hand);
+    }
+
     if unarmed_attack && matches!(carry, Carry::OnBack(_)) {
         hostile_reason.get_or_insert(HostileReason::MeleeAttack);
     }
+
+    // Frame-0 explosion check (250 m) whenever protecting or awaiting a planted explosive detonation.
+    if actively_protecting || st.explosives.planted_remaining_ms(now) > 0 {
+        let me_pos = me.position().unwrap_or(Vec3::ZERO);
+        if g.explosion_near(None, me_pos, EXPLOSION_CHECK_RADIUS_M)
+            .unwrap_or(false)
+        {
+            st.explosives.note_explosion(now);
+            hostile_reason = Some(HostileReason::Explosion);
+        }
+    }
+
     if let Some(reason) = hostile_reason {
         st.peaceful.record_hostile(now, reason);
     }
 
-    // Drop on the first frame. Leave activation and any potential one-star
-    // clearing to the full scan after checking damage, aim and explosions.
-    if hostile_reason.is_some() || !carry.active() || wanted > 0 {
-        let decision = st.decide(now, wanted, carry);
+    let active_incident = if actively_protecting || wanted > 0 {
+        has_active_wanted_incident(g, &me)
+    } else {
+        false
+    };
+
+    // Drop immediately on frame 0 for any hostility, incident, wanted star, or non-active carry.
+    if hostile_reason.is_some() || !carry.active() || wanted > 0 || active_incident {
+        let decision = st.decide(now, wanted, active_incident, carry);
         if decision.mode != StatusMode::Peaceful {
             apply_flags(g, &mut st, decision);
             st.report(decision, carry, wanted);
+        }
+    } else if actively_protecting && st.last_decision.mode == StatusMode::Peaceful {
+        // Re-assert flags we ALREADY own if a game script cleared them while genuinely peaceful.
+        let decision = st.last_decision;
+        if st.we_set_police_ignore && decision.apply_police_ignore {
+            if me.ignored_by_police() == Ok(false) {
+                let _ = me.set_ignored_by_police(true);
+            }
+        }
+        if st.we_set_everyone_ignore && decision.apply_everyone_ignore {
+            if me.ignored_by_everyone() == Ok(false) {
+                let _ = me.set_ignored_by_everyone(true);
+            }
         }
     }
 
@@ -847,19 +1137,21 @@ fn tick_open_carry(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
     let my_addr = me.address();
     let me_pos = me.position().unwrap_or(Vec3::ZERO);
     let wanted = me.wanted_level().unwrap_or(0);
+    let active_incident = has_active_wanted_incident(g, &me);
     let armed = me.is_armed().unwrap_or(false);
     let fired_ms = me.last_fired_ms().unwrap_or(0);
     let aiming = g.is_aiming() || controls::pressed(g, controls::AIM);
-    let attack_pressed = controls::pressed(g, controls::ATTACK);
+    let attack_pressed = control_active(g, controls::ATTACK);
     let veh = me.vehicle();
     let in_vehicle = !matches!(veh, Ok(None));
     let veh = veh.ok().flatten();
     let cfg = state.borrow().config;
-    let carry = if cfg.enabled {
+    let (carry, held) = if cfg.enabled {
         carry::detect(g, &me, armed, in_vehicle, cfg.slung_long_guns)
     } else {
-        Carry::Unavailable
+        (Carry::Unavailable, None)
     };
+    let explosive_in_hand = matches!(carry, Carry::ExplosiveInHand);
     let veh_speed = veh.and_then(|v| v.speed().ok()).unwrap_or(0.0);
 
     let nearby = g.nearby_peds(CALM_RADIUS_M).unwrap_or_default();
@@ -890,15 +1182,25 @@ fn tick_open_carry(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
     {
         let mut st = state.borrow_mut();
 
+        // 0. Explosive/throwable ammo drop (planting C4/mines, throwing grenades, firing RPG).
+        if let Some(reason) = sample_explosive_tracker(&me, held, &mut st.explosives, now) {
+            hostile_trigger = Some(reason);
+        }
+
+        // 0b. Sub-star wanted-points rise (crime registered before stars increment).
+        if st.note_wanted_points(read_wanted_points(&me)) {
+            hostile_trigger.get_or_insert(HostileReason::WantedActive);
+        }
+
         // 1. Weapon fired (`PedWeaponMgr_OnWeaponFired` timestamp advanced).
         if fired_ms != 0 && fired_ms != st.prev_last_fired_ms {
             st.prev_last_fired_ms = fired_ms;
-            hostile_trigger = Some(HostileReason::FiredWeapon);
+            hostile_trigger.get_or_insert(HostileReason::FiredWeapon);
         }
 
         // 2. Armed trigger pull, throwable/detonate, melee, or vehicle attack.
         if hostile_trigger.is_none() {
-            hostile_trigger = combat_control_pressed(g, armed, in_vehicle);
+            hostile_trigger = combat_control_pressed(g, armed, in_vehicle, explosive_in_hand);
         }
 
         // 3. Empty-handed attack while carrying on back or close to a ped.
@@ -927,21 +1229,24 @@ fn tick_open_carry(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
         hostile_trigger = Some(HostileReason::AimedAtPed);
     }
 
-    // 6. Explosion near player (120 m covers thrown grenades & explosives).
-    if hostile_trigger.is_none()
-        && g.explosion_near(None, me_pos, EXPLOSION_CHECK_RADIUS_M)
-            .unwrap_or(false)
-    {
+    // 6. Explosion near player (250 m covers thrown grenades, remote C4, proximity mines, RPGs).
+    let explosion_detected = g
+        .explosion_near(None, me_pos, EXPLOSION_CHECK_RADIUS_M)
+        .unwrap_or(false);
+    if explosion_detected {
         hostile_trigger = Some(HostileReason::Explosion);
     }
 
     // Evaluate state machine & apply/restore flags immediately.
     let (decision, do_calm_scan) = {
         let mut st = state.borrow_mut();
+        if explosion_detected {
+            st.explosives.note_explosion(now);
+        }
         if let Some(reason) = hostile_trigger {
             st.peaceful.record_hostile(now, reason);
         }
-        let decision = st.decide(now, wanted, carry);
+        let decision = st.decide(now, wanted, active_incident, carry);
         apply_flags(g, &mut st, decision);
         st.report(decision, carry, wanted);
 
@@ -1061,7 +1366,7 @@ impl OpenCarryMenu {
             Row::toggle("Calm Store Clerks & Civilians", cfg.calm_civilians)
                 .description("Stop nearby non-hostile civilians & shopkeepers from panicking or fleeing while you are peaceful"),
             Row::toggle("Block 911 Open-Carry Reports", cfg.block_911)
-                .description("Prevent non-violent weapon-carry 911 reports and instant 1-star spikes while peaceful"),
+                .description("Prevent non-violent weapon-carry 911 reports while peaceful (never clears real wanted stars or police investigations)"),
             Row::action("Peaceful Cooldown After Combat")
                 .detail(cfg.cooldown_label())
                 .description("Time after combat/hostility before Peaceful Open Carry automatically resumes (cycles 10s / 15s / 30s / 60s)"),
@@ -1223,6 +1528,8 @@ fn register(m: &mut Mod) {
                 st.we_set_police_ignore = false;
                 st.we_set_everyone_ignore = false;
                 st.peaceful.reset();
+                st.explosives.reset();
+                st.prev_wanted_points = None;
                 st.last_carry = Carry::Unavailable;
                 st.ped_health.clear();
                 st.calmed_keys.clear();
@@ -1232,6 +1539,8 @@ fn register(m: &mut Mod) {
             GameEvent::PlayerDied => {
                 let mut st = s_evt.borrow_mut();
                 st.peaceful.reset();
+                st.explosives.reset();
+                st.prev_wanted_points = None;
                 st.last_carry = Carry::Unavailable;
                 st.ped_health.clear();
                 st.calmed_keys.clear();
@@ -1265,45 +1574,172 @@ mod tests {
         let mut st = OpenCarryState::default();
         assert!(st.config.slung_long_guns);
         let back = Carry::OnBack(9);
-        let drawn = st.decide(10, 0, Carry::InHand);
-        assert_eq!(st.decide(20, 0, back), drawn);
-        assert!(!drawn.clear_one_star_spike);
+        let drawn = st.decide(10, 0, false, Carry::InHand);
+        assert_eq!(st.decide(20, 0, false, back), drawn);
         for carry in [
+            Carry::ExplosiveInHand,
             Carry::NoVisibleWeapon,
             Carry::Vehicle,
             Carry::BackDisabled,
             Carry::Unavailable,
         ] {
-            assert_eq!(st.decide(30, 0, carry), ProtectionDecision::standby());
+            assert_eq!(st.decide(30, 0, false, carry), ProtectionDecision::standby());
         }
         st.peaceful.record_hostile(40, HostileReason::MeleeAttack);
-        assert_eq!(st.decide(40, 0, back), ProtectionDecision::hostile(15_000));
-        assert_eq!(st.decide(15_040, 0, back), drawn);
+        assert_eq!(
+            st.decide(40, 0, false, back),
+            ProtectionDecision::hostile(15_000)
+        );
+        assert_eq!(st.decide(15_040, 0, false, back), drawn);
     }
 
     #[test]
-    fn only_continuous_protected_carry_can_clear_a_spike() {
+    fn one_star_wanted_never_clears_even_during_continuous_slung_or_hand_carry() {
         let back = Carry::OnBack(10);
         let mut st = OpenCarryState::default();
-        assert_eq!(st.decide(0, 1, back).mode, StatusMode::Hostile);
-        let peaceful = st.decide(10, 0, back);
+        let peaceful = st.decide(10, 0, false, back);
+        assert_eq!(peaceful.mode, StatusMode::Peaceful);
         st.we_set_police_ignore = true;
         st.update_status(peaceful, back, 0);
-        assert!(st.decide(20, 1, back).clear_one_star_spike);
-        assert!(!st.decide(30, 1, Carry::InHand).clear_one_star_spike);
-        assert!(!st.decide(40, 1, back).clear_one_star_spike);
-        st.decide(50, 0, back);
-        st.peaceful.record_hostile(60, HostileReason::Explosion);
-        assert!(!st.decide(60, 1, back).clear_one_star_spike);
-        assert_eq!(st.decide(70, 2, back).mode, StatusMode::Hostile);
-        assert!(!st.decide(30_000, 1, back).clear_one_star_spike);
+
+        // Even while continuously carrying on back with police_ignore active, a 1-star wanted
+        // level (e.g. explosive lure, delayed detonation, or Police Response Time restoring a held
+        // level) ALWAYS transitions to Hostile and drops protection — NEVER cleared!
+        let d_back = st.decide(20, 1, false, back);
+        assert_eq!(d_back.mode, StatusMode::Hostile);
+        assert!(!d_back.apply_police_ignore);
+        assert!(!d_back.apply_everyone_ignore);
+
+        let d_hand = st.decide(30, 1, false, Carry::InHand);
+        assert_eq!(d_hand.mode, StatusMode::Hostile);
+        assert!(!d_hand.apply_police_ignore);
+
+        // After evading (0 stars, no incident) and cooldown elapses, peaceful resumes.
+        assert_eq!(st.decide(35_000, 0, false, back).mode, StatusMode::Peaceful);
+    }
+
+    #[test]
+    fn active_law_incident_blocks_peaceful_mode_at_zero_stars_even_with_slung_rifle() {
+        let back = Carry::OnBack(9);
+        let mut st = OpenCarryState::default();
+
+        // Explosion lure starts an active CWantedIncident while stars are still 0.
+        st.peaceful.record_hostile(1_000, HostileReason::Explosion);
+        assert_eq!(st.decide(1_000, 0, true, back).mode, StatusMode::Hostile);
+
+        // 25s later (past the 15s cooldown!), cops are STILL investigating the blast (stars=0,
+        // has_active_incident=true). Must stay Hostile so arriving cops are never blinded!
+        let d_investigating = st.decide(26_000, 0, true, back);
+        assert_eq!(d_investigating.mode, StatusMode::Hostile);
+        assert!(!d_investigating.apply_police_ignore);
+        assert!(!d_investigating.apply_everyone_ignore);
+        assert_eq!(st.peaceful.last_reason, HostileReason::LawIncident);
+
+        // Incident clears at t=40_000 -> post-incident cooldown (15s from last active tick) runs.
+        assert_eq!(st.decide(40_000, 0, false, back).mode, StatusMode::Hostile);
+        // Once cooldown after the investigation ends (26_000 + 15_000 = 41_000), peaceful resumes.
+        assert_eq!(st.decide(41_000, 0, false, back).mode, StatusMode::Peaceful);
+    }
+
+    #[test]
+    fn explosive_tracker_catches_planting_c4_and_last_grenade_and_ignores_unthrown_equip() {
+        let mut tr = ExplosiveTracker::default();
+        let sticky_hash = 0x2C37_31D9;
+        let grenade_hash = 0x93E2_20BD;
+
+        // Scrolling onto sticky bombs without throwing does not trigger hostility.
+        assert_eq!(
+            tr.update(
+                1_000,
+                Some(TrackedExplosive {
+                    hash: sticky_hash,
+                    group: carry::GROUP_THROWN,
+                    ammo: 5,
+                }),
+                |_| Some(5),
+            ),
+            None
+        );
+        assert_eq!(tr.update(1_500, None, |_| Some(5)), None);
+        assert_eq!(tr.planted_remaining_ms(1_500), 0);
+
+        // Equip sticky bomb (ammo 5) and plant one (ammo drops 5 -> 4) -> 120s planted window!
+        assert_eq!(
+            tr.update(
+                2_000,
+                Some(TrackedExplosive {
+                    hash: sticky_hash,
+                    group: carry::GROUP_THROWN,
+                    ammo: 5,
+                }),
+                |_| Some(5),
+            ),
+            None
+        );
+        assert_eq!(
+            tr.update(
+                2_500,
+                Some(TrackedExplosive {
+                    hash: sticky_hash,
+                    group: carry::GROUP_THROWN,
+                    ammo: 4,
+                }),
+                |_| Some(4),
+            ),
+            Some(HostileReason::PlantedExplosive)
+        );
+        assert_eq!(tr.planted_remaining_ms(2_500), PLANTED_EXPLOSIVE_WINDOW_MS);
+
+        // Player puts hands empty (rifle on back) and waits 30s before detonating -> still held!
+        assert_eq!(tr.update(3_000, None, |_| Some(4)), None);
+        assert_eq!(
+            tr.planted_remaining_ms(32_500),
+            PLANTED_EXPLOSIVE_WINDOW_MS - 30_000
+        );
+
+        // Explosion detonates 30s later -> clears the long planted hold so normal cooldown takes over.
+        tr.note_explosion(32_500);
+        assert_eq!(tr.planted_remaining_ms(32_500), 0);
+
+        // Throwing the very last grenade (ammo 1 -> removed/0 on next tick) is also detected!
+        assert_eq!(
+            tr.update(
+                40_000,
+                Some(TrackedExplosive {
+                    hash: grenade_hash,
+                    group: carry::GROUP_THROWN,
+                    ammo: 1,
+                }),
+                |_| Some(1),
+            ),
+            None
+        );
+        assert_eq!(
+            tr.update(40_500, None, |_| Some(0)),
+            Some(HostileReason::PlantedExplosive)
+        );
+        assert_eq!(tr.planted_remaining_ms(40_500), PLANTED_EXPLOSIVE_WINDOW_MS);
+    }
+
+    #[test]
+    fn wanted_points_rise_triggers_hostile_while_static_or_decaying_points_do_not() {
+        let mut st = OpenCarryState::default();
+        assert!(!st.note_wanted_points(Some(0)));
+        assert!(!st.note_wanted_points(Some(0)));
+        // Crime adds sub-star wanted points -> triggers immediately!
+        assert!(st.note_wanted_points(Some(25)));
+        // Static or decaying points do NOT re-trigger.
+        assert!(!st.note_wanted_points(Some(25)));
+        assert!(!st.note_wanted_points(Some(10)));
+        // Second crime raises points again -> triggers!
+        assert!(st.note_wanted_points(Some(40)));
     }
 
     #[test]
     fn log_changes_for_carry_and_hostility_but_not_every_tick() {
         let mut st = OpenCarryState::default();
         let back = Carry::OnBack(2);
-        let peaceful = st.decide(0, 0, back);
+        let peaceful = st.decide(0, 0, false, back);
         assert!(st.update_status(peaceful, Carry::InHand, 0).is_some());
         assert_eq!(
             st.update_status(peaceful, back, 0).unwrap().reason,
@@ -1311,12 +1747,12 @@ mod tests {
         );
         assert!(st.update_status(peaceful, back, 0).is_none());
         st.peaceful.record_hostile(10, HostileReason::FiredWeapon);
-        let hostile = st.decide(10, 0, back);
+        let hostile = st.decide(10, 0, false, back);
         assert_eq!(
             st.update_status(hostile, back, 0).unwrap().reason,
             "Fired Weapon"
         );
-        let next = st.decide(100, 0, back);
+        let next = st.decide(100, 0, false, back);
         assert!(st.update_status(next, back, 0).is_none());
         assert_eq!(st.update_status(next, back, 1).unwrap().reason, "Wanted");
     }
@@ -1327,41 +1763,37 @@ mod tests {
         let mut st = PeacefulState::default();
 
         // Unarmed or in vehicle -> Standby (normal law, no flags applied).
-        let standby = st.evaluate(1_000, 0, false, cfg);
+        let standby = st.evaluate(1_000, 0, false, 0, false, cfg);
         assert_eq!(standby.mode, StatusMode::Standby);
         assert!(!standby.apply_police_ignore);
         assert!(!standby.apply_everyone_ignore);
         assert!(!standby.calm_nearby_peds);
-        assert!(!standby.clear_one_star_spike);
 
         // Armed on foot -> Peaceful open-carry protection active.
-        let dec = st.evaluate(1_500, 0, true, cfg);
+        let dec = st.evaluate(1_500, 0, false, 0, true, cfg);
         assert_eq!(dec.mode, StatusMode::Peaceful);
         assert!(dec.apply_police_ignore);
         assert!(dec.apply_everyone_ignore);
         assert!(dec.calm_nearby_peds);
-        assert!(!dec.clear_one_star_spike);
         assert_eq!(dec.cooldown_remaining_ms, 0);
     }
 
     #[test]
-    fn disabled_mode_never_applies_protection_or_clears_wanted() {
+    fn disabled_mode_never_applies_protection() {
         let cfg = OpenCarryConfig {
             enabled: false,
             ..Default::default()
         };
         let mut st = PeacefulState::default();
 
-        let dec0 = st.evaluate(1_000, 0, true, cfg);
+        let dec0 = st.evaluate(1_000, 0, false, 0, true, cfg);
         assert_eq!(dec0.mode, StatusMode::Disabled);
         assert!(!dec0.apply_police_ignore);
         assert!(!dec0.apply_everyone_ignore);
         assert!(!dec0.calm_nearby_peds);
-        assert!(!dec0.clear_one_star_spike);
 
-        let dec1 = st.evaluate(2_000, 1, true, cfg);
+        let dec1 = st.evaluate(2_000, 1, false, 0, true, cfg);
         assert_eq!(dec1.mode, StatusMode::Disabled);
-        assert!(!dec1.clear_one_star_spike);
     }
 
     #[test]
@@ -1372,7 +1804,7 @@ mod tests {
         st.record_hostile(10_000, HostileReason::FiredWeapon);
 
         // Immediately after firing: hostile, 15s remaining.
-        let d1 = st.evaluate(10_000, 0, true, cfg);
+        let d1 = st.evaluate(10_000, 0, false, 0, true, cfg);
         assert_eq!(d1.mode, StatusMode::Hostile);
         assert!(!d1.apply_police_ignore);
         assert!(!d1.apply_everyone_ignore);
@@ -1380,12 +1812,12 @@ mod tests {
         assert_eq!(d1.cooldown_remaining_ms, 15_000);
 
         // Halfway through cooldown: still hostile, 5s remaining.
-        let d2 = st.evaluate(20_000, 0, true, cfg);
+        let d2 = st.evaluate(20_000, 0, false, 0, true, cfg);
         assert_eq!(d2.mode, StatusMode::Hostile);
         assert_eq!(d2.cooldown_remaining_ms, 5_000);
 
         // At cooldown expiry (10_000 + 15_000) while open-carrying: back to peaceful!
-        let d3 = st.evaluate(25_000, 0, true, cfg);
+        let d3 = st.evaluate(25_000, 0, false, 0, true, cfg);
         assert_eq!(d3.mode, StatusMode::Peaceful);
         assert!(d3.apply_police_ignore);
         assert!(d3.apply_everyone_ignore);
@@ -1395,71 +1827,30 @@ mod tests {
     }
 
     #[test]
-    fn wanted_earned_after_hostility_is_never_cleared_even_after_cooldown() {
+    fn any_wanted_level_always_marks_hostile_and_runs_post_chase_cooldown() {
         let cfg = OpenCarryConfig::default(); // 15s cooldown
         let mut st = PeacefulState::default();
 
-        // Player shoots someone at t=5_000 and gets 1 star at t=6_000.
-        st.record_hostile(5_000, HostileReason::FiredWeapon);
-        let d1 = st.evaluate(6_000, 1, true, cfg);
+        let d1 = st.evaluate(10_000, 1, false, 0, true, cfg);
         assert_eq!(d1.mode, StatusMode::Hostile);
-        assert!(!d1.clear_one_star_spike);
-        assert!(st.had_legit_wanted);
-
-        // Even 30s later (past the 15s cooldown), while still wanted (1 star), NEVER clear!
-        let d2 = st.evaluate(35_000, 1, true, cfg);
-        assert_eq!(d2.mode, StatusMode::Hostile);
-        assert!(!d2.clear_one_star_spike);
-        assert!(!d2.apply_police_ignore);
-
-        // Once the player evades police and wanted level returns to 0, peaceful resumes when armed on foot.
-        let d3 = st.evaluate(36_000, 0, true, cfg);
-        assert_eq!(d3.mode, StatusMode::Peaceful);
-        assert!(!st.had_legit_wanted);
-    }
-
-    #[test]
-    fn one_star_spike_cleared_only_when_open_carrying_on_foot_never_in_vehicle_or_unarmed() {
-        let cfg = OpenCarryConfig::default();
-        let mut st = PeacefulState::default();
-
-        // Unarmed or in a vehicle: 1-star wanted is a real crime (e.g. carjacking / assault) — NEVER clear!
-        let d_unarmed = st.evaluate(4_000, 1, false, cfg);
-        assert_eq!(d_unarmed.mode, StatusMode::Hostile);
-        assert!(!d_unarmed.clear_one_star_spike);
-        assert!(!d_unarmed.apply_police_ignore);
-        assert!(st.had_legit_wanted);
-
-        // Clear legit wanted back to 0 first.
-        let _ = st.evaluate(4_500, 0, false, cfg);
-
-        // Armed on foot and completely peaceful: 1-star open-carry report IS cleared.
-        let d1 = st.evaluate(5_000, 1, true, cfg);
-        assert_eq!(d1.mode, StatusMode::Peaceful);
-        assert!(d1.clear_one_star_spike);
-        assert!(d1.apply_police_ignore);
-
-        // If block_911 is OFF, do NOT clear the 1-star wanted level.
-        let cfg_no_911 = OpenCarryConfig {
-            block_911: false,
-            ..Default::default()
-        };
-        let d2 = st.evaluate(6_000, 1, true, cfg_no_911);
-        assert_eq!(d2.mode, StatusMode::Hostile);
-        assert!(!d2.clear_one_star_spike);
-    }
-
-    #[test]
-    fn two_or_more_stars_always_marks_hostile_and_never_clears() {
-        let cfg = OpenCarryConfig::default();
-        let mut st = PeacefulState::default();
-
-        let d1 = st.evaluate(10_000, 2, true, cfg);
-        assert_eq!(d1.mode, StatusMode::Hostile);
-        assert!(!d1.clear_one_star_spike);
         assert!(!d1.apply_police_ignore);
         assert!(st.had_legit_wanted);
         assert_eq!(st.last_reason, HostileReason::WantedActive);
+
+        let d2 = st.evaluate(15_000, 2, false, 0, true, cfg);
+        assert_eq!(d2.mode, StatusMode::Hostile);
+        assert!(!d2.apply_police_ignore);
+
+        // Still on cooldown right after losing stars.
+        assert_eq!(
+            st.evaluate(20_000, 0, false, 0, true, cfg).mode,
+            StatusMode::Hostile
+        );
+        // After 15s post-chase cooldown expires, peaceful resumes.
+        assert_eq!(
+            st.evaluate(30_000, 0, false, 0, true, cfg).mode,
+            StatusMode::Peaceful
+        );
     }
 
     #[test]
@@ -1473,7 +1864,7 @@ mod tests {
             block_911: false,
             cooldown_idx: DEFAULT_COOLDOWN_IDX,
         };
-        let d1 = st.evaluate(1_000, 0, true, only_civs);
+        let d1 = st.evaluate(1_000, 0, false, 0, true, only_civs);
         assert_eq!(d1.mode, StatusMode::Peaceful);
         assert!(!d1.apply_police_ignore);
         assert!(d1.apply_everyone_ignore);
@@ -1486,7 +1877,7 @@ mod tests {
             block_911: true,
             cooldown_idx: DEFAULT_COOLDOWN_IDX,
         };
-        let d2 = st.evaluate(2_000, 0, true, only_911);
+        let d2 = st.evaluate(2_000, 0, false, 0, true, only_911);
         assert_eq!(d2.mode, StatusMode::Peaceful);
         assert!(d2.apply_police_ignore);
         assert!(!d2.apply_everyone_ignore);
@@ -1574,11 +1965,26 @@ mod tests {
     }
 
     #[test]
-    fn reassert_helper_reapplies_when_game_clears_flag() {
-        assert!(needs_enable_reassert(Some(false), false));
-        assert!(needs_enable_reassert(Some(true), false));
-        assert!(!needs_enable_reassert(Some(true), true));
-        assert!(needs_enable_reassert(Some(false), true));
-        assert!(needs_enable_reassert(None, true));
+    fn reconcile_flag_respects_external_ownership_and_reasserts_owned_flags() {
+        // Another mod (e.g. Police Response Time) already set the flag -> NEVER hijack or clear!
+        assert_eq!(reconcile_flag(true, Some(true), false), FlagAction::Keep);
+        assert_eq!(reconcile_flag(false, Some(true), false), FlagAction::Keep);
+        // Clean false -> true transition claims ownership.
+        assert_eq!(
+            reconcile_flag(true, Some(false), false),
+            FlagAction::EnableAndOwn
+        );
+        // Owned and still true -> no redundant write.
+        assert_eq!(reconcile_flag(true, Some(true), true), FlagAction::Keep);
+        // Owned and script cleared it -> re-assert.
+        assert_eq!(
+            reconcile_flag(true, Some(false), true),
+            FlagAction::EnableAndOwn
+        );
+        // Leaving peaceful while owned -> disable and release.
+        assert_eq!(
+            reconcile_flag(false, Some(true), true),
+            FlagAction::DisableAndRelease
+        );
     }
 }

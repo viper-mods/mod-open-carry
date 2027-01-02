@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.8-beta.2
+
+- **Fixed: Cops instantly canceling when luring police with explosives (or committing 1-star crimes while carrying a slung rifle on the back) (reported by Sean Diaz Tech).**
+  - Removed the `clear_one_star_spike` (`me.clear_wanted_level()`) call completely: Open Carry now prevents peaceful open-carry panic/911 reports purely via `ignored_by_police` + `ignored_by_everyone` + civilian flee-calming and **never** wipes an existing wanted level or `CWantedIncident` once police are alerted or another mod (such as Police Response Time) restores a held wanted level.
+  - Added active GTA VI law-incident detection across all 3 regional `CWantedComp` slots (`LAW::_GET_WANTED_INCIDENT_FOR_PED`) plus sub-star wanted-points rise detection (`CWantedComp + 0x5F28`), keeping Open Carry in **Hostile (Law Investigation)** for the full duration of any police investigation/dispatch even while stars are `0`.
+  - Excluded throwables (`WEAPON_GROUP_THROWN`: grenades, sticky bombs/C4, proximity mines, molotovs, pipe bombs) and heavy explosive launchers (`WEAPON_GROUP_HEAVY`) from peaceful carry (`Standby (Explosive in hand)` — never falls back to `On back`), and added ammo-drop planted-explosive tracking (2-minute armed window until detonation + cooldown) so remote C4 / proximity mine lures trigger normal law on frame 0.
+  - Moved explosion detection (`250 m` radius) and `just_pressed`/`just_released` combat control checks into the fast per-frame tick so brief detonations and quick taps are never missed between 50 ms scans.
+  - Fixed external flag ownership hygiene: if another mod (such as Police Response Time or Trainer Never Wanted) already owns `ignored_by_police` or `ignored_by_everyone`, Open Carry no longer hijacks ownership or clears that mod's flag.
+
 ## v0.1.8-beta.1
 
 - Added **Slung Long Guns**, enabled by default. On foot, a visible rifle, shotgun, sniper rifle or machine gun in a non-hand equipment slot receives the same peaceful protection as a drawn weapon. The game exposes slot and entity visibility, so back placement is approximate.
