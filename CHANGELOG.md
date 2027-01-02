@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.8-beta.1
+
+- Added **Slung Long Guns**, enabled by default. On foot, a visible rifle, shotgun, sniper rifle or machine gun in a non-hand equipment slot receives the same peaceful protection as a drawn weapon. The game exposes slot and entity visibility, so back placement is approximate.
+- The menu distinguishes **In hand**, **On back** and **Standby**. The log records changes of carry, protection and reason, including the detected slot.
+- Kept the combat cooldown and vehicle restrictions. An empty-handed attack while carrying on the back immediately releases protection. A one-star report can only be cleared during continuous peaceful carry with police protection already active. No wanted-level cap or transition clears.
+
 ## v0.1.7
 - Stable release of v0.1.7-beta.3 (tester-confirmed: wanted stars and police investigations stay intact alongside Open Carry / Police Response Time). No code changes from v0.1.7-beta.3.
 

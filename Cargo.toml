@@ -1,7 +1,7 @@
 [package]
 name = "viper-open-carry"
 description = "Allows peaceful open-carry of weapons without civilians or store clerks panicking or calling 911, while immediately restoring normal AI and police reactions on any hostile action."
-version = "0.1.7"
+version = "0.1.8-beta.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false

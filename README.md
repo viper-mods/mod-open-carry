@@ -5,6 +5,14 @@ Prevents store clerks and civilians from panicking or calling 911 when you peace
 A [VIper](https://github.com/viper-community/viper) mod for GTA VI. Install it from the mod store
 in the VIper launcher.
 
+## Slung long guns
+
+**Slung Long Guns** defaults to on. Turn it off in the mod menu to protect only weapons in hand. The setting persists as `open_carry.slung_long_guns`.
+
+On GTA VI 1.0.2.1, **On back** means a rifle, shotgun, sniper rifle or machine gun is currently equipped in slot 2, 3, 9 or 10 and its weapon entity is marked visible. This approximates back placement. The visibility flag cannot tell which bone holds the gun or whether clothing hides it. A custom prop outside the equipment slots may be missed. Inventory ownership alone never qualifies. Check the mod log for the slot, reason and active ignore flags when the status changes.
+
+Vehicles, hostility and real wanted levels still suspend protection. As before, Block 911 uses a heuristic for an isolated one-star spike during peaceful carry. A crime without a detected hostile action can resemble a carry report. Existing stars on entry or a carry switch are preserved.
+
 ## Building
 
 ```sh

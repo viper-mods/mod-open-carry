@@ -1,4 +1,4 @@
-//! VIper Open Carry (`open-carry` v0.1.0)
+//! VIper Open Carry
 //!
 //! Lets you walk around, enter stores, and shop while carrying weapons without
 //! civilians or store clerks panicking, fleeing, or calling 911 — as long as
@@ -18,6 +18,9 @@
 #![cfg_attr(test, allow(dead_code))]
 
 extern crate alloc;
+
+mod carry;
+use carry::Carry;
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -47,7 +50,8 @@ const ROW_ENABLED: usize = 0;
 const ROW_CALM_CIVILIANS: usize = 1;
 const ROW_BLOCK_911: usize = 2;
 const ROW_COOLDOWN: usize = 3;
-const ROW_STATUS: usize = 4;
+const ROW_BACK: usize = 4;
+const ROW_STATUS: usize = 5;
 
 // -------------------------------------------------------------------------------------------------
 // Configuration Presets, Timing & Radius Constants
@@ -96,6 +100,7 @@ const PED_DAMAGE_THRESHOLD: f32 = 5.0;
 const MAX_TRACKED_PEDS: usize = 256;
 
 /// Persistent `g.store()` keys.
+const KEY_BACK: &str = "open_carry.slung_long_guns";
 const KEY_ENABLED: &str = "open_carry.enabled";
 const KEY_CALM_CIVILIANS: &str = "open_carry.calm_civilians";
 const KEY_BLOCK_911: &str = "open_carry.block_911";
@@ -130,6 +135,7 @@ type EntityKey = (usize, u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OpenCarryConfig {
+    slung_long_guns: bool,
     enabled: bool,
     calm_civilians: bool,
     block_911: bool,
@@ -140,6 +146,7 @@ impl Default for OpenCarryConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            slung_long_guns: true,
             calm_civilians: true,
             block_911: true,
             cooldown_idx: DEFAULT_COOLDOWN_IDX,
@@ -292,9 +299,9 @@ impl PeacefulState {
     /// - When `config.enabled == false`, protection is always off (normal law).
     /// - Any wanted level >= 2 is always a real crime — never cleared, marks hostile.
     /// - A 1-star wanted level is ONLY treated as a non-violent open-carry spike and cleared
-    ///   when `open_carrying` (armed on foot), `config.block_911` is on, `!had_legit_wanted`,
+    ///   when `open_carrying` (in hand or visibly slung on foot), `config.block_911` is on, `!had_legit_wanted`,
     ///   AND the post-combat cooldown is completely clear.
-    /// - When `!open_carrying` (unarmed or inside a vehicle), Open Carry stays in `Standby`
+    /// - When `!open_carrying` (no qualifying carry or inside a vehicle), Open Carry stays in `Standby`
     ///   so normal GTA VI law & police dispatch are never suppressed.
     /// - Never clamps `max_wanted_level` to 0 and never clears wanted at 0 stars (preserving
     ///   in-progress police investigations and other mods' dispatch timers).
@@ -378,7 +385,11 @@ fn is_in_aim_cone(
     if dir_len < 1e-4 {
         return false;
     }
-    let dir = Vec3::new(cam_dir.x / dir_len, cam_dir.y / dir_len, cam_dir.z / dir_len);
+    let dir = Vec3::new(
+        cam_dir.x / dir_len,
+        cam_dir.y / dir_len,
+        cam_dir.z / dir_len,
+    );
     // Aim at torso/upper-body height (+0.45m above ped origin)
     let target = Vec3::new(ped_pos.x, ped_pos.y, ped_pos.z + 0.45);
     let to_ped = target - cam_pos;
@@ -463,6 +474,8 @@ struct OpenCarryState {
     ped_health: PedHealthTracker,
     /// Last evaluated decision (for menu live status readout & per-frame suppression).
     last_decision: ProtectionDecision,
+    last_carry: Carry,
+    last_log: Option<StatusLog>,
     /// Last observed wanted level (for menu live status readout).
     last_wanted_level: u32,
 }
@@ -481,8 +494,87 @@ impl Default for OpenCarryState {
             calmed_keys: BTreeSet::new(),
             ped_health: PedHealthTracker::default(),
             last_decision: ProtectionDecision::disabled(),
+            last_carry: Carry::Unavailable,
+            last_log: None,
             last_wanted_level: 0,
         }
+    }
+}
+
+// Exclude the running timer and transient one-star spike so neither spams the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StatusLog {
+    mode: StatusMode,
+    carry: Carry,
+    reason: &'static str,
+    police: bool,
+    civilians: bool,
+}
+
+impl OpenCarryState {
+    fn report(&mut self, decision: ProtectionDecision, carry: Carry, wanted: u32) {
+        if let Some(status) = self.update_status(decision, carry, wanted) {
+            viper::log!(
+                "open-carry: {:?} carry={:?} reason={} stars={} police_ignore={} everyone_ignore={}",
+                status.mode,
+                carry,
+                status.reason,
+                wanted,
+                status.police,
+                status.civilians
+            );
+        }
+    }
+
+    fn update_status(
+        &mut self,
+        decision: ProtectionDecision,
+        carry: Carry,
+        wanted: u32,
+    ) -> Option<StatusLog> {
+        self.last_decision = decision;
+        self.last_carry = carry;
+        self.last_wanted_level = wanted;
+        let status = StatusLog {
+            mode: decision.mode,
+            carry,
+            reason: match decision.mode {
+                StatusMode::Hostile if wanted > 0 => "Wanted",
+                StatusMode::Hostile => self.peaceful.last_reason.label(),
+                StatusMode::Disabled => "Master toggle off",
+                StatusMode::Standby => carry.label(),
+                StatusMode::Peaceful if !self.config.block_911 && !self.config.calm_civilians => {
+                    "Both protections off"
+                }
+                StatusMode::Peaceful => carry.label(),
+            },
+            police: self.we_set_police_ignore,
+            civilians: self.we_set_everyone_ignore,
+        };
+        (self.last_log.replace(status) != Some(status)).then_some(status)
+    }
+
+    fn decide(&mut self, now: u64, wanted: u32, carry: Carry) -> ProtectionDecision {
+        // Never interpret a star already present on entry, a switch or a
+        // settings change as a report caused by this protected carry.
+        if wanted == 1
+            && (self.last_decision.mode != StatusMode::Peaceful
+                || self.last_carry != carry
+                || !self.we_set_police_ignore)
+        {
+            self.peaceful.had_legit_wanted = true;
+        }
+        self.peaceful
+            .evaluate(now, wanted, carry.active(), self.config)
+    }
+
+    fn disable(&mut self, g: &Game<'_>) {
+        restore_player_flags(g, self);
+        self.report(
+            ProtectionDecision::disabled(),
+            Carry::Unavailable,
+            self.last_wanted_level,
+        );
     }
 }
 
@@ -495,6 +587,9 @@ type SharedState = Rc<RefCell<OpenCarryState>>;
 fn load_config(g: &Game<'_>, state: &SharedState) {
     let store = g.store();
     let mut st = state.borrow_mut();
+    if let Some(v) = store.get_bool(KEY_BACK) {
+        st.config.slung_long_guns = v;
+    }
     if let Some(v) = store.get_bool(KEY_ENABLED) {
         st.config.enabled = v;
     }
@@ -513,6 +608,7 @@ fn load_config(g: &Game<'_>, state: &SharedState) {
 
 fn save_config(g: &Game<'_>, cfg: OpenCarryConfig) {
     let store = g.store();
+    let _ = store.set(KEY_BACK, cfg.slung_long_guns);
     let _ = store.set(KEY_ENABLED, cfg.enabled);
     let _ = store.set(KEY_CALM_CIVILIANS, cfg.calm_civilians);
     let _ = store.set(KEY_BLOCK_911, cfg.block_911);
@@ -578,11 +674,7 @@ fn restore_player_flags(g: &Game<'_>, st: &mut OpenCarryState) {
     }
 }
 
-fn apply_flags(
-    g: &Game<'_>,
-    st: &mut OpenCarryState,
-    decision: ProtectionDecision,
-) {
+fn apply_flags(g: &Game<'_>, st: &mut OpenCarryState, decision: ProtectionDecision) {
     let Ok(me) = g.player() else { return };
 
     // Wait until the player ped has a live CWantedComp (guards loading screens & transitions).
@@ -617,7 +709,7 @@ fn apply_flags(
 
     // 3. Only clear a pure 1-star peaceful open-carry spike (NEVER clear at 0 stars — calling
     //    `clear_wanted_level()` at 0 stars destroys active `CWantedIncident` investigations!).
-    if decision.clear_one_star_spike {
+    if decision.clear_one_star_spike && me.wanted_level() == Ok(1) {
         let _ = me.clear_wanted_level();
     }
 }
@@ -646,7 +738,7 @@ fn combat_control_pressed(g: &Game<'_>, armed: bool, in_vehicle: bool) -> Option
 
 /// Lightweight per-frame tick (`1 ms`) using exclusively `scrThread`-free VIper SDK calls:
 /// - Drops protection on frame 0 the instant a gunshot, throwable, melee, or vehicle attack occurs.
-/// - Drops owned flags on frame 0 the instant the player holsters or enters a vehicle.
+/// - Drops owned flags on frame 0 the instant the player stops carrying or enters a vehicle.
 fn tick_fast_hostility(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
     let Ok(me) = g.player() else {
         return Ok(Flow::Continue);
@@ -658,8 +750,7 @@ fn tick_fast_hostility(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
     let now = g.now_ms();
     let fired_ms = me.last_fired_ms().unwrap_or(0);
     let armed = me.is_armed().unwrap_or(false);
-    let in_vehicle = me.vehicle().ok().flatten().is_some();
-    let open_carrying = armed && !in_vehicle;
+    let in_vehicle = !matches!(me.vehicle(), Ok(None));
 
     let mut st = state.borrow_mut();
     if !st.config.enabled {
@@ -675,25 +766,31 @@ fn tick_fast_hostility(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
         hostile_reason = Some(reason);
     }
 
-    if let Some(reason) = hostile_reason {
-        st.peaceful.record_hostile(now, reason);
-        let cfg = st.config;
-        let wanted = me.wanted_level().unwrap_or(0);
-        let decision = st.peaceful.evaluate(now, wanted, open_carrying, cfg);
-        st.last_decision = decision;
-        st.last_wanted_level = wanted;
-        apply_flags(g, &mut st, decision);
+    let wanted = me.wanted_level().unwrap_or(0);
+    let unarmed_attack = !armed && !in_vehicle && controls::pressed(g, controls::ATTACK);
+    if hostile_reason.is_none()
+        && !unarmed_attack
+        && st.last_decision.mode != StatusMode::Peaceful
+        && wanted == 0
+    {
         return Ok(Flow::Continue);
     }
+    let carry = carry::detect(g, &me, armed, in_vehicle, st.config.slung_long_guns);
+    if unarmed_attack && matches!(carry, Carry::OnBack(_)) {
+        hostile_reason.get_or_insert(HostileReason::MeleeAttack);
+    }
+    if let Some(reason) = hostile_reason {
+        st.peaceful.record_hostile(now, reason);
+    }
 
-    // If the player holstered or entered a vehicle while we still hold flags, drop them immediately.
-    if !open_carrying && (st.we_set_police_ignore || st.we_set_everyone_ignore) {
-        let cfg = st.config;
-        let wanted = me.wanted_level().unwrap_or(0);
-        let decision = st.peaceful.evaluate(now, wanted, false, cfg);
-        st.last_decision = decision;
-        st.last_wanted_level = wanted;
-        apply_flags(g, &mut st, decision);
+    // Drop on the first frame. Leave activation and any potential one-star
+    // clearing to the full scan after checking damage, aim and explosions.
+    if hostile_reason.is_some() || !carry.active() || wanted > 0 {
+        let decision = st.decide(now, wanted, carry);
+        if decision.mode != StatusMode::Peaceful {
+            apply_flags(g, &mut st, decision);
+            st.report(decision, carry, wanted);
+        }
     }
 
     Ok(Flow::Continue)
@@ -754,9 +851,15 @@ fn tick_open_carry(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
     let fired_ms = me.last_fired_ms().unwrap_or(0);
     let aiming = g.is_aiming() || controls::pressed(g, controls::AIM);
     let attack_pressed = controls::pressed(g, controls::ATTACK);
-    let veh = me.vehicle().ok().flatten();
-    let in_vehicle = veh.is_some();
-    let open_carrying = armed && !in_vehicle;
+    let veh = me.vehicle();
+    let in_vehicle = !matches!(veh, Ok(None));
+    let veh = veh.ok().flatten();
+    let cfg = state.borrow().config;
+    let carry = if cfg.enabled {
+        carry::detect(g, &me, armed, in_vehicle, cfg.slung_long_guns)
+    } else {
+        Carry::Unavailable
+    };
     let veh_speed = veh.and_then(|v| v.speed().ok()).unwrap_or(0.0);
 
     let nearby = g.nearby_peds(CALM_RADIUS_M).unwrap_or_default();
@@ -798,8 +901,13 @@ fn tick_open_carry(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
             hostile_trigger = combat_control_pressed(g, armed, in_vehicle);
         }
 
-        // 3. Unarmed melee attack right next to a ped.
-        if hostile_trigger.is_none() && !armed && !in_vehicle && attack_pressed && ped_in_melee_range {
+        // 3. Empty-handed attack while carrying on back or close to a ped.
+        if hostile_trigger.is_none()
+            && !armed
+            && !in_vehicle
+            && attack_pressed
+            && (ped_in_melee_range || matches!(carry, Carry::OnBack(_)))
+        {
             hostile_trigger = Some(HostileReason::MeleeAttack);
         }
 
@@ -833,11 +941,9 @@ fn tick_open_carry(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
         if let Some(reason) = hostile_trigger {
             st.peaceful.record_hostile(now, reason);
         }
-        let cfg = st.config;
-        let decision = st.peaceful.evaluate(now, wanted, open_carrying, cfg);
-        st.last_decision = decision;
-        st.last_wanted_level = wanted;
+        let decision = st.decide(now, wanted, carry);
         apply_flags(g, &mut st, decision);
+        st.report(decision, carry, wanted);
 
         let should_scan = decision.calm_nearby_peds
             && now.saturating_sub(st.last_calm_scan_ms) >= CALM_SCAN_INTERVAL_MS;
@@ -891,7 +997,7 @@ fn tick_open_carry(g: &Game<'_>, state: &SharedState) -> Result<Flow> {
 }
 
 // -------------------------------------------------------------------------------------------------
-// In-Game Menu (`VIper Open Carry v0.1.0`)
+// In-Game Menu
 // -------------------------------------------------------------------------------------------------
 
 struct OpenCarryMenu {
@@ -919,14 +1025,14 @@ impl OpenCarryMenu {
                 String::from("Open Carry Protection is turned off."),
             ),
             StatusMode::Standby => (
-                String::from("Status: Standby (Holstered / In Vehicle)"),
+                format!("Status: Standby ({})", st.last_carry.label()),
                 String::from("Normal Law"),
                 String::from(
-                    "Normal law enforcement is active while unarmed or inside a vehicle. Draw a weapon on foot for Peaceful Open Carry.",
+                    "On foot, draw a weapon or enable back carry with a visible slung long gun.",
                 ),
             ),
             StatusMode::Peaceful => (
-                String::from("Status: Peaceful Open Carry"),
+                format!("Status: Peaceful ({})", st.last_carry.label()),
                 format!("Calmed: {} (total {})", st.calmed_nearby, st.calmed_total),
                 String::from(
                     "Walk around & enter stores with weapons freely. Any shot, aiming at peds, or violence restores normal law immediately.",
@@ -959,9 +1065,9 @@ impl OpenCarryMenu {
             Row::action("Peaceful Cooldown After Combat")
                 .detail(cfg.cooldown_label())
                 .description("Time after combat/hostility before Peaceful Open Carry automatically resumes (cycles 10s / 15s / 30s / 60s)"),
-            Row::action(status_label)
-                .detail(status_detail)
-                .description(status_desc),
+            Row::toggle("Slung Long Guns", cfg.slung_long_guns)
+                .description("Include visible long guns in non-hand equipment slots while on foot."),
+            Row::action(status_label).detail(status_detail).description(status_desc),
         ]
     }
 }
@@ -977,7 +1083,11 @@ impl MenuHandler for OpenCarryMenu {
     }
 
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
-        let Event::Selected { page: PAGE_MAIN, row } = event else {
+        let Event::Selected {
+            page: PAGE_MAIN,
+            row,
+        } = event
+        else {
             return Ok(());
         };
 
@@ -987,8 +1097,7 @@ impl MenuHandler for OpenCarryMenu {
                 ROW_ENABLED => {
                     st.config.enabled = !st.config.enabled;
                     if !st.config.enabled {
-                        restore_player_flags(g, &mut st);
-                        st.last_decision = ProtectionDecision::disabled();
+                        st.disable(g);
                     }
                     Some(st.config)
                 }
@@ -1018,6 +1127,17 @@ impl MenuHandler for OpenCarryMenu {
                 }
                 ROW_COOLDOWN => {
                     st.config.cycle_cooldown();
+                    Some(st.config)
+                }
+                ROW_BACK => {
+                    st.config.slung_long_guns = !st.config.slung_long_guns;
+                    if !st.config.slung_long_guns
+                        && matches!(st.last_carry, Carry::OnBack(_))
+                        && st.last_decision.mode == StatusMode::Peaceful
+                    {
+                        restore_player_flags(g, &mut st);
+                        st.report(ProtectionDecision::standby(), Carry::BackDisabled, 0);
+                    }
                     Some(st.config)
                 }
                 ROW_STATUS => None,
@@ -1063,8 +1183,7 @@ fn register(m: &mut Mod) {
             let mut st = s_toggle.borrow_mut();
             st.config.enabled = !st.config.enabled;
             if !st.config.enabled {
-                restore_player_flags(g, &mut st);
-                st.last_decision = ProtectionDecision::disabled();
+                st.disable(g);
             }
             (st.config.enabled, st.config)
         };
@@ -1104,6 +1223,7 @@ fn register(m: &mut Mod) {
                 st.we_set_police_ignore = false;
                 st.we_set_everyone_ignore = false;
                 st.peaceful.reset();
+                st.last_carry = Carry::Unavailable;
                 st.ped_health.clear();
                 st.calmed_keys.clear();
                 st.calmed_nearby = 0;
@@ -1112,6 +1232,7 @@ fn register(m: &mut Mod) {
             GameEvent::PlayerDied => {
                 let mut st = s_evt.borrow_mut();
                 st.peaceful.reset();
+                st.last_carry = Carry::Unavailable;
                 st.ped_health.clear();
                 st.calmed_keys.clear();
                 st.calmed_nearby = 0;
@@ -1138,6 +1259,67 @@ fn register(m: &mut Mod) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slung_uses_same_protection_and_cooldown_as_drawn() {
+        let mut st = OpenCarryState::default();
+        assert!(st.config.slung_long_guns);
+        let back = Carry::OnBack(9);
+        let drawn = st.decide(10, 0, Carry::InHand);
+        assert_eq!(st.decide(20, 0, back), drawn);
+        assert!(!drawn.clear_one_star_spike);
+        for carry in [
+            Carry::NoVisibleWeapon,
+            Carry::Vehicle,
+            Carry::BackDisabled,
+            Carry::Unavailable,
+        ] {
+            assert_eq!(st.decide(30, 0, carry), ProtectionDecision::standby());
+        }
+        st.peaceful.record_hostile(40, HostileReason::MeleeAttack);
+        assert_eq!(st.decide(40, 0, back), ProtectionDecision::hostile(15_000));
+        assert_eq!(st.decide(15_040, 0, back), drawn);
+    }
+
+    #[test]
+    fn only_continuous_protected_carry_can_clear_a_spike() {
+        let back = Carry::OnBack(10);
+        let mut st = OpenCarryState::default();
+        assert_eq!(st.decide(0, 1, back).mode, StatusMode::Hostile);
+        let peaceful = st.decide(10, 0, back);
+        st.we_set_police_ignore = true;
+        st.update_status(peaceful, back, 0);
+        assert!(st.decide(20, 1, back).clear_one_star_spike);
+        assert!(!st.decide(30, 1, Carry::InHand).clear_one_star_spike);
+        assert!(!st.decide(40, 1, back).clear_one_star_spike);
+        st.decide(50, 0, back);
+        st.peaceful.record_hostile(60, HostileReason::Explosion);
+        assert!(!st.decide(60, 1, back).clear_one_star_spike);
+        assert_eq!(st.decide(70, 2, back).mode, StatusMode::Hostile);
+        assert!(!st.decide(30_000, 1, back).clear_one_star_spike);
+    }
+
+    #[test]
+    fn log_changes_for_carry_and_hostility_but_not_every_tick() {
+        let mut st = OpenCarryState::default();
+        let back = Carry::OnBack(2);
+        let peaceful = st.decide(0, 0, back);
+        assert!(st.update_status(peaceful, Carry::InHand, 0).is_some());
+        assert_eq!(
+            st.update_status(peaceful, back, 0).unwrap().reason,
+            "On back"
+        );
+        assert!(st.update_status(peaceful, back, 0).is_none());
+        st.peaceful.record_hostile(10, HostileReason::FiredWeapon);
+        let hostile = st.decide(10, 0, back);
+        assert_eq!(
+            st.update_status(hostile, back, 0).unwrap().reason,
+            "Fired Weapon"
+        );
+        let next = st.decide(100, 0, back);
+        assert!(st.update_status(next, back, 0).is_none());
+        assert_eq!(st.update_status(next, back, 1).unwrap().reason, "Wanted");
+    }
 
     #[test]
     fn peaceful_when_open_carrying_on_foot_and_standby_when_holstered_or_in_vehicle() {
@@ -1286,6 +1468,7 @@ mod tests {
 
         let only_civs = OpenCarryConfig {
             enabled: true,
+            slung_long_guns: true,
             calm_civilians: true,
             block_911: false,
             cooldown_idx: DEFAULT_COOLDOWN_IDX,
@@ -1298,6 +1481,7 @@ mod tests {
 
         let only_911 = OpenCarryConfig {
             enabled: true,
+            slung_long_guns: true,
             calm_civilians: false,
             block_911: true,
             cooldown_idx: DEFAULT_COOLDOWN_IDX,
